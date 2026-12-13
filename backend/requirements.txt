@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+python-multipart
+pydantic
+numpy
+scipy
+soundfile
+onnxruntime
+faster-whisper
+yt-dlp
+httpx
