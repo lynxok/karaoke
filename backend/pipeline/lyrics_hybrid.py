@@ -13,6 +13,7 @@ from scipy.signal import butter, sosfilt
 
 from models import LyricLine, LyricWord
 from pipeline.ffmpeg_utils import _FFMPEG_BIN
+from storage import get_settings
 
 _WHISPER_MODEL_CACHE: dict[str, object] = {}
 
@@ -269,7 +270,7 @@ def distribute_words_for_line(line: LyricLine, env: np.ndarray | None = None, ho
         words.append(LyricWord(word=tok, start=round(cur, 3), end=round(max(cur + 0.05, nxt), 3)))
         cur = nxt
 
-    return LyricLine(start=round(start_t, 3), end=round(end_t, 3), text=line.text, words=words)
+    return LyricLine(start=round(start_t, 3), end=round(end_t, 3), text=line.text, words=words, singer=line.singer)
 
 
 def align_lyrics_to_vocals(
@@ -298,6 +299,7 @@ def align_lyrics_to_vocals(
             end=round(max(0.1, ln.end + offset), 3),
             text=ln.text,
             words=shifted_words,
+            singer=ln.singer,
         )
         out.append(distribute_words_for_line(shifted, env=env, hop_hz=50))
     return out, offset
@@ -399,11 +401,45 @@ def _norm_phonetic(s: str) -> str:
     return s.replace("ll", "y").replace("v", "b").replace("z", "s").replace("ce", "se").replace("ci", "si").replace("h", "")
 
 
+def _place_unanchored_run(
+    tokens: list[str],
+    win_start: float,
+    win_end: float,
+    env: np.ndarray | None,
+    hop_hz: int = 50,
+) -> list[LyricWord]:
+    """Spread unmatched words inside [win_start, win_end], following vocal energy when available."""
+    if not tokens:
+        return []
+    win_end = max(win_start + 0.15 * len(tokens), win_end)
+    tmp = LyricLine(start=round(win_start, 3), end=round(win_end, 3), text=" ".join(tokens))
+    placed = distribute_words_for_line(tmp, env=env, hop_hz=hop_hz)
+    if len(placed.words) != len(tokens):
+        step = (win_end - win_start) / len(tokens)
+        return [
+            LyricWord(word=t, start=round(win_start + i * step, 3), end=round(win_start + (i + 1) * step, 3))
+            for i, t in enumerate(tokens)
+        ]
+    return list(placed.words)
+
+
 def align_official_lines_with_whisper(
     official_lines: list[LyricLine],
     whisper_words: list[LyricWord],
+    env: np.ndarray | None = None,
+    line_timed: bool = False,
+    hop_hz: int = 50,
+    line_window_sec: float = 1.5,
 ) -> list[LyricLine]:
-    """Phonetic Needleman-Wunsch DP alignment: official spelling + acoustic word timestamps."""
+    """
+    Phonetic Needleman-Wunsch DP alignment: official spelling + acoustic word timestamps.
+
+    line_timed=True means official_lines come with human-curated line times (LRCLIB synced / subs):
+    each word may only anchor to a Whisper word inside its own line window (+-line_window_sec), so
+    Whisper refines word timing but can never drag a line away from where the LRC places it.
+    Unanchored words are spread with the vocal energy envelope (env) and never across an
+    instrumental break.
+    """
     off_tokens: list[tuple[int, int, str, float]] = []
     for li, ln in enumerate(official_lines):
         toks = [t for t in ln.text.strip().split() if t]
@@ -427,6 +463,35 @@ def align_official_lines_with_whisper(
         if approx_t > 0 and len(op) >= 3 and len(wh_map.get(op, [])) == 1:
             diffs.append(wh_map[op][0] - approx_t)
     est_offset = float(np.median(diffs)) if len(diffs) >= 3 else 0.0
+    if line_timed and abs(est_offset) > 4.0:
+        # LRC lines were already shifted by the intro-offset step; a big residual means a bad match.
+        est_offset = 0.0
+
+    # Per-token allowed window (only when lines are human-timed)
+    win_lo = np.full(m, -1e9, dtype=np.float64)
+    win_hi = np.full(m, 1e9, dtype=np.float64)
+    if line_timed:
+        for i, (li, _, _, _) in enumerate(off_tokens):
+            ln = official_lines[li]
+            win_lo[i] = ln.start + est_offset - line_window_sec
+            win_hi[i] = max(ln.end, ln.start + 0.5) + est_offset + line_window_sec
+
+    # Similarity cache (pure-python SequenceMatcher is the hot spot)
+    sim_cache: dict[tuple[str, str], float] = {}
+
+    def sim(a: str, b: str) -> float:
+        if not a or not b:
+            return 0.0
+        if a == b:
+            return 1.0
+        key = (a, b)
+        v = sim_cache.get(key)
+        if v is None:
+            v = difflib.SequenceMatcher(None, a, b).ratio()
+            sim_cache[key] = v
+        return v
+
+    wh_starts = [w.start for w in whisper_words]
 
     # DP table (M+1) x (K+1)
     dp = np.zeros((m + 1, k + 1), dtype=np.float32)
@@ -442,16 +507,17 @@ def align_official_lines_with_whisper(
     for i in range(1, m + 1):
         op = off_p[i - 1]
         approx_t = off_tokens[i - 1][3]
+        lo, hi = win_lo[i - 1], win_hi[i - 1]
         for j in range(1, k + 1):
-            wp = wh_p[j - 1]
-            if op and op == wp:
-                r = 1.0
+            ws = wh_starts[j - 1]
+            if line_timed and (ws < lo or ws > hi):
+                match_sc = -0.85
             else:
-                r = difflib.SequenceMatcher(None, op, wp).ratio() if (op and wp) else 0.0
-            match_sc = (2.4 * r - 0.5) if r >= 0.52 else -0.85
-            if approx_t > 0:
-                dt = abs((whisper_words[j - 1].start - est_offset) - approx_t)
-                match_sc -= 0.03 * max(0.0, dt - 16.0)
+                r = sim(op, wh_p[j - 1])
+                match_sc = (2.4 * r - 0.5) if r >= 0.52 else -0.85
+                if approx_t > 0 and not line_timed:
+                    dt = abs((ws - est_offset) - approx_t)
+                    match_sc -= 0.03 * max(0.0, dt - 16.0)
 
             d_val = dp[i - 1, j - 1] + match_sc
             u_val = dp[i - 1, j] + gap_pen
@@ -472,9 +538,9 @@ def align_official_lines_with_whisper(
     while i > 0 and j > 0:
         move = bt[i, j]
         if move == 1:
-            op, wp = off_p[i - 1], wh_p[j - 1]
-            r = 1.0 if (op and op == wp) else difflib.SequenceMatcher(None, op, wp).ratio()
-            if r >= 0.52:
+            ws = wh_starts[j - 1]
+            in_win = (not line_timed) or (win_lo[i - 1] <= ws <= win_hi[i - 1])
+            if in_win and sim(off_p[i - 1], wh_p[j - 1]) >= 0.52:
                 anchors[i - 1] = whisper_words[j - 1]
                 matched_cnt += 1
             i -= 1
@@ -487,33 +553,96 @@ def align_official_lines_with_whisper(
     if matched_cnt / float(m) < 0.30:
         return official_lines
 
-    # Interpolate unanchored words monotonically between anchors
-    resolved: list[LyricWord] = []
+    # Enforce monotonic anchors (drop any anchor that goes back in time)
+    last_t = -1.0
+    for idx in range(m):
+        a = anchors[idx]
+        if a is None:
+            continue
+        if a.start < last_t:
+            anchors[idx] = None
+        else:
+            last_t = a.start
+
+    # Resolve unanchored runs, split per lyric line so a run never spans an instrumental break
+    resolved: list[LyricWord | None] = [None] * m
+    for idx in range(m):
+        a = anchors[idx]
+        if a is not None:
+            resolved[idx] = LyricWord(word=off_tokens[idx][2], start=a.start, end=a.end)
+
     idx = 0
     while idx < m:
-        if anchors[idx] is not None:
-            a = anchors[idx]
-            assert a is not None
-            resolved.append(LyricWord(word=off_tokens[idx][2], start=a.start, end=a.end))
+        if resolved[idx] is not None:
             idx += 1
-        else:
-            end_run = idx
-            while end_run < m and anchors[end_run] is None:
-                end_run += 1
-            run_len = end_run - idx
-            prev_end = resolved[-1].end if resolved else max(0.0, (anchors[end_run].start - run_len * 0.30) if end_run < m and anchors[end_run] else 0.0)
-            next_start = anchors[end_run].start if (end_run < m and anchors[end_run]) else (prev_end + run_len * 0.30)
-            span = max(0.15 * run_len, next_start - prev_end)
-            step = span / run_len
-            for r_i in range(run_len):
-                ws = round(prev_end + r_i * step, 3)
-                we = round(max(ws + 0.06, prev_end + (r_i + 1) * step), 3)
-                resolved.append(LyricWord(word=off_tokens[idx + r_i][2], start=ws, end=we))
-            idx = end_run
+            continue
+        end_run = idx
+        while end_run < m and resolved[end_run] is None:
+            end_run += 1
+        prev_end = resolved[idx - 1].end if idx > 0 and resolved[idx - 1] else None  # type: ignore[union-attr]
+        next_start = resolved[end_run].start if end_run < m and resolved[end_run] else None  # type: ignore[union-attr]
+        prev_line = off_tokens[idx - 1][0] if idx > 0 else None
+        next_line = off_tokens[end_run][0] if end_run < m else None
 
-    # Rebuild LyricLines
+        # Group run tokens by line
+        groups: list[tuple[int, list[int]]] = []
+        for t_i in range(idx, end_run):
+            li = off_tokens[t_i][0]
+            if groups and groups[-1][0] == li:
+                groups[-1][1].append(t_i)
+            else:
+                groups.append((li, [t_i]))
+
+        for li, members in groups:
+            ln = official_lines[li]
+            n_tok = len(members)
+            nominal = 0.32 * n_tok + 0.2
+            lo = prev_end if prev_end is not None else 0.0
+            hi = next_start if next_start is not None else lo + nominal
+
+            if line_timed:
+                l_lo = ln.start + est_offset
+                l_hi = max(ln.end, ln.start + 0.5) + est_offset
+                # Respect neighbours that are already resolved, but stay inside the line's window
+                w_lo = max(lo, l_lo) if (prev_end is not None and li == prev_line) else max(l_lo, lo)
+                w_hi = min(hi, l_hi) if next_start is not None else l_hi
+                if w_hi - w_lo < 0.12 * n_tok:
+                    w_lo, w_hi = max(lo, l_lo - 0.3), max(max(lo, l_lo - 0.3) + 0.15 * n_tok, min(hi, l_hi + 0.6))
+            else:
+                span = hi - lo
+                if span > nominal * 2.0 + 2.0:
+                    # Long silence inside the run: hug the side that belongs to the same lyric line
+                    if prev_end is not None and li == prev_line:
+                        w_lo, w_hi = lo, lo + nominal
+                    elif next_start is not None and li == next_line:
+                        w_lo, w_hi = hi - nominal, hi
+                    elif prev_end is None:
+                        w_lo, w_hi = max(0.0, hi - nominal), hi
+                    else:
+                        w_lo, w_hi = lo, lo + nominal
+                else:
+                    w_lo, w_hi = lo, hi
+
+            placed = _place_unanchored_run([off_tokens[t][2] for t in members], w_lo, w_hi, env, hop_hz)
+            for t_i, pw in zip(members, placed):
+                resolved[t_i] = pw
+            prev_end = placed[-1].end if placed else prev_end
+            prev_line = li
+        idx = end_run
+
+    # Final monotonic clean-up
+    out_words: list[LyricWord] = []
+    cur = 0.0
+    for rw in resolved:
+        assert rw is not None
+        s = max(cur, rw.start)
+        e = max(s + 0.06, rw.end)
+        out_words.append(LyricWord(word=rw.word, start=round(s, 3), end=round(e, 3)))
+        cur = s + 0.02
+
+    # Rebuild LyricLines (keeping duet / singer tags)
     line_buckets: dict[int, list[LyricWord]] = {}
-    for (li, _, _, _), rw in zip(off_tokens, resolved):
+    for (li, _, _, _), rw in zip(off_tokens, out_words):
         line_buckets.setdefault(li, []).append(rw)
 
     out_lines: list[LyricLine] = []
@@ -521,9 +650,59 @@ def align_official_lines_with_whisper(
         wlist = line_buckets.get(li, [])
         if wlist:
             out_lines.append(
-                LyricLine(start=wlist[0].start, end=wlist[-1].end, text=ln.text, words=wlist)
+                LyricLine(start=wlist[0].start, end=wlist[-1].end, text=ln.text, words=wlist, singer=ln.singer)
             )
     return out_lines
+
+
+def shift_lines(lines: list[LyricLine], offset: float) -> list[LyricLine]:
+    if abs(offset) < 1e-6:
+        return lines
+    out: list[LyricLine] = []
+    for ln in lines:
+        out.append(
+            LyricLine(
+                start=round(max(0.0, ln.start + offset), 3),
+                end=round(max(0.1, ln.end + offset), 3),
+                text=ln.text,
+                singer=ln.singer,
+                words=[
+                    LyricWord(word=w.word, start=round(max(0.0, w.start + offset), 3), end=round(max(0.05, w.end + offset), 3))
+                    for w in ln.words
+                ],
+            )
+        )
+    return out
+
+
+def vocal_envelope_from_audio(vocals: np.ndarray, sr: int, hop_hz: int = 50) -> np.ndarray:
+    """Same envelope as _compute_vocal_envelope but from an in-memory array."""
+    audio = vocals
+    if audio.ndim > 1:
+        audio = np.mean(audio, axis=1 if audio.shape[1] <= 2 else 0)
+    if audio.size == 0 or sr <= 0:
+        return np.zeros(1, dtype=np.float32)
+    sos = butter(4, [180.0, min(3800.0, sr * 0.45)], btype="bandpass", fs=sr, output="sos")
+    filtered = sosfilt(sos, audio.astype(np.float32))
+    step = max(1, sr // hop_hz)
+    n_frames = len(filtered) // step
+    if n_frames == 0:
+        return np.zeros(1, dtype=np.float32)
+    frames = filtered[: n_frames * step].reshape(n_frames, step)
+    env = np.sqrt(np.mean(frames * frames, axis=1)).astype(np.float32)
+    p95 = float(np.percentile(env, 95)) or 1e-6
+    return np.clip(env / p95, 0.0, 1.5)
+
+
+def compute_vocal_envelope(vocals_path: Path, hop_hz: int = 50) -> np.ndarray | None:
+    try:
+        if vocals_path.suffix.lower() == ".wav":
+            env, _ = _compute_vocal_envelope(vocals_path, hop_hz=hop_hz)
+            return env
+        audio_16k = decode_audio_16k_mono(vocals_path)
+        return vocal_envelope_from_audio(audio_16k, 16000, hop_hz=hop_hz)
+    except Exception:
+        return None
 
 
 def transcribe_whisper_words(
@@ -568,7 +747,8 @@ def transcribe_whisper_words(
             pass
 
     audio_16k = decode_audio_16k_mono(vocals_path)
-    model = _get_whisper_model("small")
+    whisper_size = get_settings().whisper_model or "small"
+    model = _get_whisper_model(whisper_size)
     lang_arg = None if not language or language == "auto" else language
     segments, _ = model.transcribe(
         audio_16k,

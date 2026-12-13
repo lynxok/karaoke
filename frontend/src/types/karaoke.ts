@@ -36,6 +36,8 @@ export interface LyricLine {
   end: number;
   text: string;
   words: LyricWord[];
+  /** Duets: 0 = everyone, 1 = singer A, 2 = singer B */
+  singer?: number;
 }
 
 export interface SongSection {
@@ -70,12 +72,15 @@ export interface SongRecord {
   progress: number;
   stage_label: string;
   error?: string | null;
+  logs?: string[];
   lyrics_source: LyricsSource;
   lyric_offset_sec: number;
   tracks?: SongTracks | null;
   lyrics: LyricLine[];
   sections: SongSection[];
   vocal_pitch: PitchPoint[];
+  last_played_at?: string | null;
+  duet_names?: string[];
 }
 
 export interface YouTubeSearchResult {
@@ -89,9 +94,24 @@ export interface YouTubeSearchResult {
 
 export interface AppSettings {
   separation_mode: "cpu_fast" | "cpu_hq" | "cloud_replicate";
+  whisper_model?: string;
   download_video_bg: boolean;
   groq_api_key: string;
   replicate_api_token: string;
+  organizer_pin?: string;
+  guest_requests?: "off" | "auto";
+  guest_max_pending?: number;
+}
+
+export interface AiModelItem {
+  id: string;
+  kind: "whisper" | "mdx";
+  name: string;
+  size_mb: number;
+  description: string;
+  installed: boolean;
+  active: boolean;
+  custom?: boolean;
 }
 
 export type TvMode = "lobby" | "calling" | "singing" | "celebration";
@@ -102,6 +122,7 @@ export interface QueueEntry {
   singers: string;
   added_at: string;
   status: "waiting" | "called" | "singing";
+  source?: "organizer" | "guest";
 }
 
 export interface RankingEntry {
@@ -114,9 +135,17 @@ export interface RankingEntry {
   created_at: string;
 }
 
+export interface RankingSession {
+  id: string;
+  closed_at: string;
+  venue_name: string;
+  entries: RankingEntry[];
+}
+
 export interface PartyState {
   queue: QueueEntry[];
   ranking: RankingEntry[];
+  ranking_history?: RankingSession[];
   recent_singers: string[];
   venue_name?: string;
   venue_logo_url?: string | null;
@@ -135,6 +164,7 @@ export interface LiveSyncState {
   pitch_semitones: number;
   stem_mode: "ai_stem" | "instant_dsp";
   show_video_bg: boolean;
+  show_pitch_lane?: boolean;
   live_mic_score: number;
   live_mic_note: string | null;
   live_mic_rating: string;
@@ -146,4 +176,5 @@ export interface NetworkInfo {
   lan_ip: string;
   port: number;
   tv_url: string;
+  guest_url?: string;
 }

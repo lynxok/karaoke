@@ -27,6 +27,8 @@ import { LyricsEditModal } from "./LyricsEditModal";
 import { PlayerControlsBar } from "./PlayerControlsBar";
 import { SectionTimeline } from "./SectionTimeline";
 import { SettingsModal } from "./SettingsModal";
+import { QrCode } from "./QrCode";
+import { LyricsTimingEditor } from "./LyricsTimingEditor";
 
 export function OrganizerConsole() {
   const engineRef = useRef<KaraokeAudioEngine | null>(null);
@@ -72,6 +74,7 @@ export function OrganizerConsole() {
   const [stemMode, setStemMode] = useState<StemMode>("ai_stem");
   const [pitchSemitones, setPitchSemitones] = useState(0);
   const [showVideoBg, setShowVideoBg] = useState(true);
+  const [showPitchLane, setShowPitchLane] = useState(true);
   const [playError, setPlayError] = useState<string | null>(null);
 
   const [micEnabled, setMicEnabled] = useState(false);
@@ -87,12 +90,15 @@ export function OrganizerConsole() {
   const [juryScore, setJuryScore] = useState(90);
 
   // Right panel: Queue vs Ranking
-  const [rightTab, setRightTab] = useState<"queue" | "ranking">("queue");
+  const [rightTab, setRightTab] = useState<"queue" | "ranking" | "history">("queue");
   const [confirmClearRank, setConfirmClearRank] = useState(false);
   const [lyricsModalOpen, setLyricsModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [outputSinkId, setOutputSinkId] = useState("");
   const [pendingAutoPlayId, setPendingAutoPlayId] = useState<string | null>(null);
+  const [logSong, setLogSong] = useState<SongRecord | null>(null);
+  const [guestQrOpen, setGuestQrOpen] = useState(false);
+  const [timingEditorOpen, setTimingEditorOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<{
     update_available: boolean;
     latest_version: string;
@@ -193,8 +199,8 @@ export function OrganizerConsole() {
         : activeSong.tracks.instrumental ||
           activeSong.tracks.instrumental_preview ||
           activeSong.tracks.original;
-    const preserve = engine.audioElement.currentTime > 0;
-    engine.loadTracks(bestInst, activeSong.tracks.vocals ?? null, preserve);
+    // Same song id => seamless stem upgrade at the current position; new id => starts at 0
+    engine.loadTracks(bestInst, activeSong.tracks.vocals ?? null, true, activeSong.id);
   }, [
     live.audio_output,
     activeSong?.id,
@@ -214,12 +220,11 @@ export function OrganizerConsole() {
 
     const tick = () => {
       if (live.audio_output === "organizer") {
-        const el = engine.audioElement;
-        const t = el.currentTime || 0;
-        const playing = !el.paused && !el.ended;
+        // heardTime = what the audience hears (output + pitch-shifter latency compensated)
+        const t = engine.heardTime;
+        const playing = !engine.paused;
         setCurrentTime(t);
         setIsPlaying(playing);
-        engine.syncVocalsDrift();
 
         const now = performance.now();
         if (now - lastWsPush > 80) {
@@ -231,6 +236,7 @@ export function OrganizerConsole() {
             pitch_semitones: pitchSemitones,
             stem_mode: stemMode,
             show_video_bg: showVideoBg,
+            show_pitch_lane: showPitchLane,
             live_mic_score: micScore100,
             live_mic_note: micSample?.noteName ?? null,
             live_mic_rating: micSample?.rating ?? "silent",
@@ -276,6 +282,7 @@ export function OrganizerConsole() {
     pitchSemitones,
     stemMode,
     showVideoBg,
+    showPitchLane,
     micScore100,
     micSample?.noteName,
     micSample?.rating,
@@ -569,10 +576,12 @@ export function OrganizerConsole() {
   }
 
   const canPlay = Boolean(
-    activeSong?.tracks &&
+    activeSong &&
+      activeSong.status === "done" &&
+      activeSong.tracks &&
       (stemMode === "instant_dsp"
         ? activeSong.tracks.original
-        : activeSong.tracks.instrumental || activeSong.tracks.instrumental_preview)
+        : activeSong.tracks.instrumental)
   );
 
   // Auto-start playback when a "Pasar Ya" song finishes its 35s preview
@@ -668,6 +677,26 @@ export function OrganizerConsole() {
               {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
               <span className="font-mono">{netInfo.tv_url}</span>
             </button>
+          )}
+
+          {netInfo?.guest_url && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setGuestQrOpen((v) => !v)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/30 text-cyan-200 font-semibold cursor-pointer"
+                title="Los clientes escanean este QR y se anotan solos"
+              >
+                📱 QR Pedidos
+              </button>
+              {guestQrOpen && (
+                <div className="absolute right-0 top-full mt-2 z-40 w-60 p-3 rounded-2xl bg-slate-900 border border-white/15 shadow-2xl space-y-2 text-center">
+                  <QrCode value={netInfo.guest_url} className="w-full aspect-square" />
+                  <div className="text-[11px] font-mono text-slate-300 break-all">{netInfo.guest_url}</div>
+                  <div className="text-[11px] text-slate-400">También aparece en la Pantalla TV cuando no hay nadie cantando.</div>
+                </div>
+              )}
+            </div>
           )}
 
           <button
@@ -858,24 +887,51 @@ export function OrganizerConsole() {
                 <div key={s.id} className="p-2 rounded-xl bg-slate-950/70 border border-white/5 flex items-center justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <p className="text-xs font-bold text-white truncate">{s.title}</p>
-                    <p className="text-[10px] text-slate-400 truncate">
-                      {s.status === "done" ? "Lista" : `${s.progress}% • ${s.stage_label}`}
-                    </p>
+                      <p className="text-[10px] text-slate-400 truncate">
+                        {s.status === "done" ? "Lista" : `${s.progress}% • ${s.stage_label}`}
+                      </p>
+                      {(s.error || (s.logs && s.logs.length > 0)) && (
+                        <button
+                          type="button"
+                          onClick={() => setLogSong(s)}
+                          className="text-[10px] text-amber-300 hover:underline cursor-pointer"
+                        >
+                          Ver log
+                        </button>
+                      )}
+                    {s.status === "error" && s.error && (
+                      <p className="text-[10px] text-rose-400 truncate" title={s.error}>
+                        {s.error}
+                      </p>
+                    )}
                   </div>
                   <div className="flex gap-1 shrink-0">
                     <button
                       type="button"
+                      disabled={s.status !== "done"}
                       onClick={() => void enqueueExistingSong(s.id, false)}
-                      className="px-2 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-200 text-[10px] font-bold cursor-pointer"
+                      className="px-2 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-200 text-[10px] font-bold cursor-pointer disabled:opacity-35"
                     >
                       + Cola
                     </button>
                     <button
                       type="button"
+                      disabled={s.status !== "done"}
                       onClick={() => void enqueueExistingSong(s.id, true)}
-                      className="px-2 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-[10px] font-bold cursor-pointer"
+                      className="px-2 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-[10px] font-bold cursor-pointer disabled:opacity-35"
                     >
                       Pasar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await fetch(`/api/songs/${s.id}`, { method: "DELETE" });
+                        setSongs((prev) => prev.filter((item) => item.id !== s.id));
+                      }}
+                      className="p-1 rounded-lg hover:bg-rose-500/20 text-slate-500 hover:text-rose-400 cursor-pointer"
+                      title="Borrar canción de la PC"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>
@@ -917,6 +973,9 @@ export function OrganizerConsole() {
             showVideoBg={showVideoBg}
             micEnabled={micEnabled}
             micSample={micSample}
+            showPitchLane={showPitchLane}
+            pitchSemitones={pitchSemitones}
+            activeSingers={live.active_singers}
             micDevices={micDevices}
             activeMicId={activeMicId}
             activeMicLabel={activeMicLabel}
@@ -992,6 +1051,9 @@ export function OrganizerConsole() {
             pitchSemitones={pitchSemitones}
             lyricOffset={activeSong?.lyric_offset_sec ?? 0}
             showVideoBg={showVideoBg}
+            showPitchLane={showPitchLane}
+            hasPitch={(activeSong?.vocal_pitch?.length ?? 0) > 20}
+            onTogglePitchLane={() => setShowPitchLane((v) => !v)}
             micEnabled={micEnabled}
             onTogglePlay={() => void togglePlay()}
             onRestartSong={() => void handleRestartSong()}
@@ -1037,6 +1099,7 @@ export function OrganizerConsole() {
             onToggleVideoBg={() => setShowVideoBg((v) => !v)}
             onToggleMic={() => void toggleMic()}
             onOpenLyricsEdit={() => setLyricsModalOpen(true)}
+            onOpenTimingEditor={() => setTimingEditorOpen(true)}
             onOpenLibrary={() => setLeftTab("library")}
             onOpenSettings={() => setSettingsOpen(true)}
             onToggleFullscreen={() => {
@@ -1048,7 +1111,7 @@ export function OrganizerConsole() {
 
         {/* RIGHT: Queue of Singers + Ranking */}
         <aside className="lg:col-span-3 border-l border-white/10 bg-slate-900/50 flex flex-col min-h-0">
-          <div className="grid grid-cols-2 gap-1 p-2 border-b border-white/10 text-xs font-bold">
+          <div className="grid grid-cols-3 gap-1 p-2 border-b border-white/10 text-xs font-bold">
             <button
               type="button"
               onClick={() => setRightTab("queue")}
@@ -1066,6 +1129,15 @@ export function OrganizerConsole() {
               }`}
             >
               Ranking ({party.ranking.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setRightTab("history")}
+              className={`py-2 rounded-lg cursor-pointer ${
+                rightTab === "history" ? "bg-cyan-500 text-slate-950" : "text-slate-400 hover:bg-white/5"
+              }`}
+            >
+              Historial ({party.ranking_history?.length ?? 0})
             </button>
           </div>
 
@@ -1108,6 +1180,9 @@ export function OrganizerConsole() {
                         <div className="min-w-0">
                           <div className="text-xs font-black uppercase text-cyan-300 truncate">
                             #{idx + 1} • {q.singers}
+                            {q.source === "guest" && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded-md bg-cyan-500/20 text-cyan-300 text-[9px] font-black align-middle" title="Pedido desde el celular">📱</span>
+                            )}
                           </div>
                           <div className="text-xs text-white font-semibold truncate">
                             {s?.title ?? "Cargando..."}
@@ -1209,7 +1284,7 @@ export function OrganizerConsole() {
                         onClick={() => setConfirmClearRank(true)}
                         className="text-[11px] text-slate-400 hover:text-rose-300 cursor-pointer"
                       >
-                        Vaciar Ranking
+                        Resetear y guardar en Historial
                       </button>
                     )}
                   </div>
@@ -1246,6 +1321,53 @@ export function OrganizerConsole() {
                 ))}
               </>
             )}
+
+            {rightTab === "history" &&
+              ((party.ranking_history?.length ?? 0) === 0 ? (
+                <p className="text-center text-xs text-slate-500 py-10">
+                  Todavía no hay noches guardadas. Al resetear un ranking, se archiva acá automáticamente.
+                </p>
+              ) : (
+                party.ranking_history?.map((sess) => (
+                  <div key={sess.id} className="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-2">
+                    <div className="flex items-center justify-between gap-2 border-b border-white/5 pb-1.5">
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-cyan-300 truncate">
+                          {new Date(sess.closed_at).toLocaleString("es-AR", {
+                            day: "2-digit",
+                            month: "2-digit",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                          {sess.venue_name ? ` • ${sess.venue_name}` : ""}
+                        </div>
+                        <div className="text-[10px] text-slate-400">{sess.entries.length} participantes</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const r = await fetch(`/api/party/ranking/history/${sess.id}`, { method: "DELETE" });
+                          if (r.ok) applyPartyResponse(await r.json());
+                        }}
+                        className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
+                        title="Eliminar del historial"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="space-y-1">
+                      {sess.entries.slice(0, 5).map((e, i) => (
+                        <div key={e.id} className="flex items-center justify-between text-[11px]">
+                          <span className="truncate text-slate-200 uppercase">
+                            {i === 0 ? "🥇" : i === 1 ? "🥈" : i === 2 ? "🥉" : `#${i + 1}`} {e.singers}
+                          </span>
+                          <span className="font-mono font-bold text-amber-300 shrink-0">{e.score}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              ))}
           </div>
         </aside>
       </div>
@@ -1255,6 +1377,17 @@ export function OrganizerConsole() {
         open={lyricsModalOpen}
         onClose={() => setLyricsModalOpen(false)}
         onUpdated={(updated) => setSongs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))}
+      />
+
+      <LyricsTimingEditor
+        song={activeSong}
+        open={timingEditorOpen}
+        currentTime={currentTime}
+        isPlaying={isPlaying}
+        onSeek={handleSeek}
+        onTogglePlay={() => void togglePlay()}
+        onClose={() => setTimingEditorOpen(false)}
+        onSaved={(updated) => setSongs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))}
       />
 
       <SettingsModal
@@ -1268,7 +1401,44 @@ export function OrganizerConsole() {
           setOutputSinkId(sinkId);
           void engineRef.current?.setOutputDevice(sinkId);
         }}
+        engine={engineRef.current}
+        onSongsChanged={() =>
+          void fetch("/api/songs")
+            .then((r) => (r.ok ? r.json() : null))
+            .then((list) => {
+              if (list) setSongs(list);
+            })
+        }
       />
+
+      {logSong && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-slate-900 border border-white/15 p-5 space-y-3 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-white text-sm truncate">Log: {logSong.title}</h3>
+              <button
+                type="button"
+                onClick={() => setLogSong(null)}
+                className="px-2 py-1 rounded-lg bg-white/5 text-slate-300 text-xs cursor-pointer"
+              >
+                Cerrar
+              </button>
+            </div>
+            {logSong.error && (
+              <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200 break-words">
+                <strong>Error:</strong> {logSong.error}
+              </div>
+            )}
+            <div className="max-h-60 overflow-y-auto rounded-xl bg-slate-950 border border-white/10 p-3 font-mono text-[11px] text-slate-300 space-y-1">
+              {logSong.logs && logSong.logs.length > 0 ? (
+                logSong.logs.map((line, i) => <div key={i}>{line}</div>)
+              ) : (
+                <div className="text-slate-500">Sin registros detallados para esta canción.</div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -43,6 +43,8 @@ class LyricLine(BaseModel):
     end: float
     text: str
     words: list[LyricWord] = Field(default_factory=list)
+    # Duets: 0 = everyone / not assigned, 1 = singer A, 2 = singer B
+    singer: int = 0
 
 
 class SongSection(BaseModel):
@@ -77,19 +79,28 @@ class SongRecord(BaseModel):
     progress: int = 0
     stage_label: str = "En cola..."
     error: str | None = None
+    logs: list[str] = Field(default_factory=list)
     lyrics_source: LyricsSource = "none"
     lyric_offset_sec: float = 0.0
     tracks: SongTracks | None = None
     lyrics: list[LyricLine] = Field(default_factory=list)
     sections: list[SongSection] = Field(default_factory=list)
     vocal_pitch: list[PitchPoint] = Field(default_factory=list)
+    last_played_at: str | None = None
+    duet_names: list[str] = Field(default_factory=list)
 
 
 class AppSettings(BaseModel):
     separation_mode: Literal["cpu_fast", "cpu_hq", "cloud_replicate"] = "cpu_fast"
+    whisper_model: str = "small"
     download_video_bg: bool = True
     groq_api_key: str = ""
     replicate_api_token: str = ""
+    # Security: PIN required for LAN devices that are not this PC (empty = open)
+    organizer_pin: str = ""
+    # Guest song requests from phones (QR)
+    guest_requests: Literal["off", "auto"] = "auto"
+    guest_max_pending: int = 2
 
 
 class QueueEntry(BaseModel):
@@ -98,6 +109,7 @@ class QueueEntry(BaseModel):
     singers: str
     added_at: str
     status: Literal["waiting", "called", "singing"] = "waiting"
+    source: Literal["organizer", "guest"] = "organizer"
 
 
 class RankingEntry(BaseModel):
@@ -110,9 +122,17 @@ class RankingEntry(BaseModel):
     created_at: str
 
 
+class RankingSession(BaseModel):
+    id: str
+    closed_at: str
+    venue_name: str = ""
+    entries: list[RankingEntry] = Field(default_factory=list)
+
+
 class PartyState(BaseModel):
     queue: list[QueueEntry] = Field(default_factory=list)
     ranking: list[RankingEntry] = Field(default_factory=list)
+    ranking_history: list[RankingSession] = Field(default_factory=list)
     recent_singers: list[str] = Field(default_factory=list)
     venue_name: str = ""
     venue_logo_url: str | None = None
@@ -131,6 +151,7 @@ class LiveSyncState(BaseModel):
     pitch_semitones: int = 0
     stem_mode: Literal["ai_stem", "instant_dsp"] = "ai_stem"
     show_video_bg: bool = True
+    show_pitch_lane: bool = True
     live_mic_score: int = 0
     live_mic_note: str | None = None
     live_mic_rating: str = "silent"

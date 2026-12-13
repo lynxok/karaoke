@@ -1,7 +1,7 @@
-import queue
+import itertools
 import threading
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import soundfile as sf
@@ -13,15 +13,19 @@ from pipeline.lyrics_hybrid import (
     align_lyrics_to_vocals,
     align_official_lines_with_whisper,
     align_plain_text_to_timed_lines,
+    compute_vocal_envelope,
+    estimate_intro_offset,
     fetch_lrclib,
     group_words_into_karaoke_lines,
     parse_youtube_json3,
+    shift_lines,
     transcribe_whisper_words,
+    vocal_envelope_from_audio,
 )
 from pipeline.structure_pitch import detect_song_sections, extract_vocal_pitch_contour
 from pipeline.vocal_separator import separate_progressive
 from pipeline.youtube import download_youtube_audio, download_youtube_video_bg
-from storage import get_settings, get_song, list_songs, song_dir, upsert_song
+from storage import get_party_state, get_settings, get_song, list_songs, song_dir, upsert_song
 
 
 @dataclass
@@ -30,9 +34,55 @@ class QueueTask:
     youtube_url: str | None = None
     local_file: Path | None = None
     language: str = "auto"
+    seq: int = field(default=0)
 
 
-_TASK_QUEUE: queue.Queue[QueueTask] = queue.Queue()
+class _PartyAwareQueue:
+    """
+    FIFO queue that always hands out first the song that is on stage, then the songs in
+    party-queue order, then the rest in arrival order. This way the next singer's song is
+    separated while the current one is being sung.
+    """
+
+    def __init__(self) -> None:
+        self._items: list[QueueTask] = []
+        self._cond = threading.Condition()
+        self._counter = itertools.count()
+
+    def put(self, task: QueueTask) -> None:
+        with self._cond:
+            task.seq = next(self._counter)
+            self._items.append(task)
+            self._cond.notify()
+
+    def _priority(self, task: QueueTask) -> tuple[int, int]:
+        try:
+            if party_hub.live_state.active_song_id == task.song_id:
+                return (0, task.seq)
+            order = [e.song_id for e in get_party_state().queue]
+            if task.song_id in order:
+                return (1 + order.index(task.song_id), task.seq)
+        except Exception:
+            pass
+        return (10_000, task.seq)
+
+    def get(self) -> QueueTask:
+        with self._cond:
+            while not self._items:
+                self._cond.wait()
+            best = min(self._items, key=self._priority)
+            self._items.remove(best)
+            return best
+
+    def task_done(self) -> None:
+        return None
+
+    def pending_ids(self) -> list[str]:
+        with self._cond:
+            return [t.song_id for t in sorted(self._items, key=self._priority)]
+
+
+_TASK_QUEUE = _PartyAwareQueue()
 _WORKER_STARTED = False
 _WORKER_LOCK = threading.Lock()
 
@@ -40,6 +90,10 @@ _WORKER_LOCK = threading.Lock()
 def enqueue_song(task: QueueTask) -> None:
     start_worker()
     _TASK_QUEUE.put(task)
+
+
+def pending_song_ids() -> list[str]:
+    return _TASK_QUEUE.pending_ids()
 
 
 def start_worker() -> None:
@@ -63,6 +117,15 @@ def _update_song(song_id: str, **fields) -> SongRecord | None:
         return None
     for k, v in fields.items():
         setattr(rec, k, v)
+    if "stage_label" in fields and fields["stage_label"]:
+        from datetime import datetime
+
+        ts = datetime.now().strftime("%H:%M:%S")
+        msg = f"[{ts}] {fields['stage_label']}"
+        if fields.get("error"):
+            msg += f" — ERROR: {fields['error']}"
+        rec.logs.append(msg)
+        rec.logs = rec.logs[-40:]
     upsert_song(rec)
     party_hub.notify_song_updated_threadsafe(rec)
     return rec
@@ -172,6 +235,7 @@ def _process_task(task: QueueTask) -> None:
         _update_song(sid, status="previewing", progress=26, stage_label="Preparando primeros 35s sin voz (CPU)...")
 
         def on_preview(prev_inst, prev_voc, sr):
+            nonlocal fast_lines
             sf.write(str(prev_wav), prev_inst, sr)
             prev_mp3 = out_dir / "instrumental_preview.mp3"
             encode_mp3(prev_wav, prev_mp3, bitrate="160k")
@@ -180,6 +244,19 @@ def _process_task(task: QueueTask) -> None:
             cur = get_song(sid)
             if not cur:
                 return
+            if fast_lines and lyrics_source in ("lrclib_synced", "youtube_subs"):
+                # Fix album-vs-video intro mismatch as soon as the first 35s of vocals exist
+                try:
+                    usable = [ln for ln in fast_lines if ln.end < 30.0]
+                    if len(usable) >= 3:
+                        env_p = vocal_envelope_from_audio(prev_voc, sr, hop_hz=50)
+                        off_p = estimate_intro_offset(usable, env_p, hop_hz=50)
+                        if abs(off_p) > 0.05:
+                            fast_lines = shift_lines(fast_lines, off_p)
+                            cur.lyrics = shift_lines(cur.lyrics, off_p)
+                            cur.sections = detect_song_sections(cur.lyrics, duration)
+                except Exception:
+                    traceback.print_exc()
             if not fast_lines:
                 prev_voc_wav = out_dir / "prev_voc_tmp.wav"
                 try:
@@ -253,6 +330,17 @@ def _process_task(task: QueueTask) -> None:
 
         # Finalize lyrics with real acoustic word-level Whisper alignment
         lang = None if task.language == "auto" else task.language
+        env = compute_vocal_envelope(vocals_wav)
+        line_timed = bool(fast_lines)
+        if fast_lines and env is not None:
+            # Whole-song cross-correlation: corrects any remaining intro offset (album vs video)
+            try:
+                off_full = estimate_intro_offset(fast_lines, env, hop_hz=50)
+                if abs(off_full) > 0.05:
+                    fast_lines = shift_lines(fast_lines, off_full)
+                    _update_song(sid, stage_label=f"Desfase de intro corregido ({off_full:+.1f}s)")
+            except Exception:
+                traceback.print_exc()
         official_lines = fast_lines
         if not official_lines and plain_lyrics:
             official_lines = [
@@ -270,12 +358,14 @@ def _process_task(task: QueueTask) -> None:
         )
 
         if official_lines and w_words:
-            final_lines = align_official_lines_with_whisper(official_lines, w_words)
+            final_lines = align_official_lines_with_whisper(official_lines, w_words, env=env, line_timed=line_timed)
             if not fast_lines:
                 lyrics_source = "lrclib_plain_aligned"
         elif w_words:
             final_lines = group_words_into_karaoke_lines(w_words)
             lyrics_source = w_src
+        elif fast_lines:
+            final_lines, _ = align_lyrics_to_vocals(fast_lines, vocals_wav, auto_shift=False)
         else:
             final_lines = fast_lines
 

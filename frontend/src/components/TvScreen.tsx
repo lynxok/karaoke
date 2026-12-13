@@ -4,6 +4,7 @@ import { KaraokeAudioEngine } from "../audio/karaokeAudioEngine";
 import { usePartySync, type RemoteCommand } from "../sync/usePartySync";
 import type { SongRecord } from "../types/karaoke";
 import { KaraokeStage } from "./KaraokeStage";
+import { QrCode } from "./QrCode";
 
 function playChime() {
   try {
@@ -38,6 +39,23 @@ export function TvScreen() {
   const [songs, setSongs] = useState<SongRecord[]>([]);
   const [syncedTime, setSyncedTime] = useState(0);
   const [tvAudioBlocked, setTvAudioBlocked] = useState(false);
+  const [guestUrl, setGuestUrl] = useState<string>("");
+  const [guestEnabled, setGuestEnabled] = useState(true);
+
+  useEffect(() => {
+    void fetch("/api/network-info")
+      .then((r) => r.json())
+      .then((d) => setGuestUrl(d.guest_url ?? ""))
+      .catch(() => {});
+    const loadGuest = () =>
+      void fetch("/api/guest/info")
+        .then((r) => r.json())
+        .then((d) => setGuestEnabled(Boolean(d.enabled)))
+        .catch(() => {});
+    loadGuest();
+    const t = window.setInterval(loadGuest, 15000);
+    return () => window.clearInterval(t);
+  }, []);
 
   const engineRef = useRef<KaraokeAudioEngine | null>(null);
   if (!engineRef.current) engineRef.current = new KaraokeAudioEngine();
@@ -130,7 +148,7 @@ export function TvScreen() {
         : activeSong.tracks.instrumental ||
           activeSong.tracks.instrumental_preview ||
           activeSong.tracks.original;
-    engine.loadTracks(bestInst, activeSong.tracks.vocals ?? null, engine.audioElement.currentTime > 0);
+    engine.loadTracks(bestInst, activeSong.tracks.vocals ?? null, true, activeSong.id);
     engine.setGuideVolume(live.guide_volume);
     engine.setStemMode(live.stem_mode);
     engine.setPitchSemitones(live.pitch_semitones);
@@ -152,14 +170,13 @@ export function TvScreen() {
     let lastPush = 0;
     const tick = () => {
       if (live.audio_output === "tv" && engineRef.current) {
-        const el = engineRef.current.audioElement;
-        const t = el.currentTime || 0;
+        const eng = engineRef.current;
+        const t = eng.heardTime;
         setSyncedTime(t);
-        engineRef.current.syncVocalsDrift();
         const now = performance.now();
         if (now - lastPush > 250) {
           lastPush = now;
-          broadcastClock({ is_playing: !el.paused && !el.ended, song_time: t });
+          broadcastClock({ is_playing: !eng.paused, song_time: t });
         }
       } else {
         setSyncedTime(computeSyncedTime());
@@ -265,6 +282,9 @@ export function TvScreen() {
             score={live.live_mic_score}
             streak={0}
             tvCleanMode={true}
+            showPitchLane={live.show_pitch_lane !== false}
+            pitchSemitones={live.pitch_semitones}
+            activeSingers={live.active_singers}
             onSeek={() => {}}
             onOpenLibrary={() => {}}
             onSelectMicDevice={() => {}}
@@ -418,7 +438,22 @@ export function TvScreen() {
             ) : (
               <div className="rounded-3xl bg-slate-900/70 border border-white/10 p-8 text-center space-y-2">
                 <div className="text-2xl font-bold text-slate-200">¡Escenario abierto!</div>
-                <div className="text-slate-400">Pedile tu canción al organizador para sumarte a la cola.</div>
+                <div className="text-slate-400">
+                  {guestEnabled && guestUrl
+                    ? "Escaneá el QR con tu celular y pedí tu canción."
+                    : "Pedile tu canción al organizador para sumarte a la cola."}
+                </div>
+              </div>
+            )}
+
+            {guestEnabled && guestUrl && (
+              <div className="flex items-center gap-5 rounded-3xl bg-white/5 border border-white/10 p-4">
+                <QrCode value={guestUrl} className="w-36 h-36 shrink-0" />
+                <div className="min-w-0 space-y-1">
+                  <div className="text-xs font-black uppercase tracking-widest text-cyan-300">📱 Pedí desde tu celular</div>
+                  <div className="text-2xl font-black text-white leading-tight">Escaneá y anotate en la cola</div>
+                  <div className="text-sm text-slate-400 font-mono truncate">{guestUrl}</div>
+                </div>
               </div>
             )}
 

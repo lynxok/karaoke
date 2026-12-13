@@ -1,5 +1,9 @@
+import os
 import tempfile
 from pathlib import Path
+
+# Run tests against a throw-away data folder so they never touch the real queue/settings
+os.environ.setdefault("LYNX_KARAOKE_DATA_DIR", tempfile.mkdtemp(prefix="lynx_karaoke_test_"))
 
 import numpy as np
 import scipy.signal as sig
@@ -143,6 +147,66 @@ def test_party_queue_and_ranking() -> None:
     print("[PASS] Party queue, stage callout, hybrid ranking & LAN IP")
 
 
+def test_line_window_alignment() -> None:
+    """LRC line windows: Whisper refines words but can't drag them into an instrumental break."""
+    lines = [
+        LyricLine(start=10, end=13, text="un poco de miel"),
+        LyricLine(start=14, end=17, text="no basta para mi"),
+        LyricLine(start=40, end=43, text="un poco de miel"),
+        LyricLine(start=44, end=47, text="no basta para mi"),
+    ]
+    ww: list[LyricWord] = []
+    for base in (10.2, 40.3):
+        for dt, w in ((0, "un"), (0.4, "poco"), (0.9, "de"), (1.3, "miel"), (4.0, "no"), (4.4, "basta"), (5.4, "mi")):
+            ww.append(LyricWord(word=w, start=base + dt, end=base + dt + 0.3))
+    ww.append(LyricWord(word="basta", start=25.0, end=25.3))  # hallucination during the solo
+    ww.sort(key=lambda w: w.start)
+    env = np.zeros(60 * 50, dtype=np.float32)
+    for a, b in ((10, 12), (14, 16.2), (40, 42), (44, 46.5)):
+        env[int(a * 50) : int(b * 50)] = 0.8
+    out = align_official_lines_with_whisper(lines, ww, env=env, line_timed=True)
+    words = [w for ln in out for w in ln.words]
+    assert len(words) == 16
+    assert all(words[i].start <= words[i + 1].start for i in range(len(words) - 1))
+    assert not any(20 < w.start < 38 for w in words), "word dragged into the instrumental"
+    paras = [w for w in words if w.word == "para"]
+    assert all(14 < w.start < 16.5 or 44 < w.start < 46.6 for w in paras), paras
+    print("[PASS] LRC line windows + energy-based fill of missing words")
+
+
+def test_api_pin_guest_storage() -> None:
+    from fastapi.testclient import TestClient
+
+    import main
+    from storage import get_settings, save_settings, upsert_song
+    from models import SongRecord
+
+    st = get_settings()
+    st.organizer_pin = "4321"
+    save_settings(st)
+    upsert_song(SongRecord(id="guestsong01", title="Prueba", created_at="2026-01-01T00:00:00+00:00", status="done"))
+
+    lan = TestClient(main.app, client=("192.168.1.50", 5000))
+    local = TestClient(main.app, client=("127.0.0.1", 5000))
+    assert lan.get("/api/auth/check").json()["pin_required"] is True
+    assert lan.delete("/api/party/ranking").status_code == 401
+    assert lan.get("/api/settings").status_code == 401
+    assert lan.delete("/api/party/ranking", headers={"x-karaoke-pin": "4321"}).status_code == 200
+    assert local.delete("/api/party/ranking").status_code == 200
+
+    r = lan.post("/api/guest/request", json={"singers": "Ana", "song_id": "guestsong01"})
+    assert r.status_code == 200 and r.json()["ok"], r.text
+    r2 = lan.post("/api/guest/request", json={"singers": "Ana", "song_id": "guestsong01"})
+    r3 = lan.post("/api/guest/request", json={"singers": "Ana", "song_id": "guestsong01"})
+    assert r2.status_code == 200 and r3.status_code == 429, (r2.text, r3.text)
+
+    usage = local.get("/api/storage").json()
+    assert "total_bytes" in usage and any(x["id"] == "guestsong01" for x in usage["songs"])
+    st.organizer_pin = ""
+    save_settings(st)
+    print("[PASS] Organizer PIN guard, guest requests (rate limit) & storage usage")
+
+
 if __name__ == "__main__":
     test_stft_istft_roundtrip()
     test_lrc_and_intro_offset()
@@ -151,4 +215,6 @@ if __name__ == "__main__":
     test_pitch_contour_440hz()
     test_onnx_cpu_separation()
     test_party_queue_and_ranking()
+    test_line_window_alignment()
+    test_api_pin_guest_storage()
     print("ALL KARAOKE TESTS PASSED")

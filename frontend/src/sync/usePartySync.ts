@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getPin } from "../auth";
 import type { LiveSyncState, PartyState, SongRecord } from "../types/karaoke";
 
 const DEFAULT_PARTY: PartyState = {
   queue: [],
   ranking: [],
+  ranking_history: [],
   recent_singers: [],
   venue_name: "",
   venue_logo_url: null,
@@ -21,6 +23,7 @@ const DEFAULT_LIVE: LiveSyncState = {
   pitch_semitones: 0,
   stem_mode: "ai_stem",
   show_video_bg: true,
+  show_pitch_lane: true,
   live_mic_score: 0,
   live_mic_note: null,
   live_mic_rating: "silent",
@@ -92,7 +95,10 @@ export function usePartySync(
     const connect = () => {
       if (closed) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws?role=${role}`);
+      const pin = getPin();
+      const ws = new WebSocket(
+        `${proto}//${window.location.host}/ws?role=${role}${pin ? `&pin=${encodeURIComponent(pin)}` : ""}`
+      );
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -164,6 +170,7 @@ export function usePartySync(
       pitch_semitones?: number;
       stem_mode?: "ai_stem" | "instant_dsp";
       show_video_bg?: boolean;
+      show_pitch_lane?: boolean;
       live_mic_score?: number;
       live_mic_note?: string | null;
       live_mic_rating?: string;

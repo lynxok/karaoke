@@ -2,6 +2,11 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Mic, Sparkles } from "lucide-react";
 import type { MicDeviceInfo, MicPitchSample } from "../audio/micPitchTracker";
 import type { LyricLine, LyricWord, SongRecord } from "../types/karaoke";
+import { PitchLane } from "./PitchLane";
+
+// Duet colours: 0 = everyone, 1 = singer A, 2 = singer B
+const DUET_FILL = ["#22d3ee", "#22d3ee", "#f472b6"];
+const DUET_BOTH = "#fbbf24";
 
 interface WordRect {
   left: number;
@@ -99,6 +104,10 @@ interface KaraokeStageProps {
   score: number;
   streak: number;
   tvCleanMode?: boolean;
+  /** Show the SingStar-style melody lane (target notes + singer trail). */
+  showPitchLane?: boolean;
+  pitchSemitones?: number;
+  activeSingers?: string;
   onSeek: (time: number) => void;
   onOpenLibrary: () => void;
   onSelectMicDevice: (deviceId: string) => void;
@@ -119,6 +128,9 @@ export function KaraokeStage({
   score,
   streak,
   tvCleanMode = false,
+  showPitchLane = false,
+  pitchSemitones = 0,
+  activeSingers = "",
   onSeek,
   onOpenLibrary,
   onSelectMicDevice,
@@ -132,8 +144,21 @@ export function KaraokeStage({
   const rectsRef = useRef<WordRect[]>([]);
   const videoRef = useRef<HTMLVideoElement>(null);
 
-  const effectiveTime = song ? currentTime + 0.1 - (song.lyric_offset_sec || 0) : currentTime + 0.1;
+  // currentTime already is the *heard* time (latency compensated by the engine). A small visual
+  // lead lets the wipe start right as the syllable is sung instead of a frame late.
+  const VISUAL_LEAD_SEC = 0.05;
+  const effectiveTime = song
+    ? currentTime + VISUAL_LEAD_SEC - (song.lyric_offset_sec || 0)
+    : currentTime + VISUAL_LEAD_SEC;
   const lyrics: LyricLine[] = song?.lyrics ?? [];
+  const isDuet = lyrics.some((l) => (l.singer ?? 0) > 0);
+  const duetNames = useMemo(() => {
+    const fromSong = song?.duet_names ?? [];
+    if (fromSong.some((n) => n.trim())) return [fromSong[0] || "A", fromSong[1] || "B"];
+    const parts = activeSingers.split(/\s*(?:&|,|\+|\sy\s|\sY\s)\s*/).filter(Boolean);
+    return parts.length >= 2 ? [parts[0], parts[1]] : ["A", "B"];
+  }, [song?.duet_names, activeSingers]);
+  const fillFor = (line: LyricLine) => (isDuet && (line.singer ?? 0) === 0 ? DUET_BOTH : DUET_FILL[line.singer ?? 0]);
 
   const activeIdx = lyrics.findIndex((ln, i) => {
     const nextStart = i + 1 < lyrics.length ? lyrics[i + 1].start : Infinity;
@@ -360,10 +385,37 @@ export function KaraokeStage({
         </div>
       )}
 
+      {/* Melody lane (SingStar style) */}
+      {showPitchLane && (song.vocal_pitch?.length ?? 0) > 20 && (
+        <div
+          className={`absolute top-3 left-4 md:left-10 z-[15] h-24 md:h-28 rounded-2xl bg-slate-950/85 backdrop-blur-sm border border-white/10 overflow-hidden pointer-events-none ${
+            micEnabled ? "right-72" : "right-4 md:right-10"
+          }`}
+        >
+          <PitchLane
+            contour={song.vocal_pitch}
+            time={effectiveTime}
+            semitones={pitchSemitones}
+            micSample={micEnabled ? micSample : null}
+          />
+        </div>
+      )}
+
+      {/* Duet legend */}
+      {isDuet && (
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 text-xs font-black uppercase tracking-wider">
+          <span className="px-3 py-1 rounded-full bg-cyan-500/20 border border-cyan-400/40 text-cyan-200">{duetNames[0]}</span>
+          <span className="px-3 py-1 rounded-full bg-pink-500/20 border border-pink-400/40 text-pink-200">{duetNames[1]}</span>
+          <span className="px-3 py-1 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-200">Todos</span>
+        </div>
+      )}
+
       {/* Teleprompter Lyrics */}
       <div
         ref={scrollBoxRef}
-        className="relative z-10 h-full overflow-y-auto px-6 md:px-16 py-24 flex flex-col items-center gap-7"
+        className={`relative z-10 h-full overflow-y-auto px-6 md:px-16 ${
+          showPitchLane && (song.vocal_pitch?.length ?? 0) > 20 ? "pt-36 md:pt-40" : "pt-24"
+        } pb-24 flex flex-col items-center gap-7`}
       >
         {lyrics.length === 0 ? (
           <div className="my-auto text-center space-y-2 max-w-md">
@@ -443,7 +495,9 @@ export function KaraokeStage({
                               : undefined
                           }
                           style={{
-                            backgroundImage: `linear-gradient(90deg, #22d3ee ${pct}%, rgba(255,255,255,0.35) ${pct}%)`,
+                            backgroundImage: `linear-gradient(90deg, ${fillFor(line)} ${pct}%, ${
+                              isDuet && (line.singer ?? 0) === 2 ? "rgba(251,207,232,0.45)" : "rgba(255,255,255,0.35)"
+                            } ${pct}%)`,
                             backgroundClip: "text",
                             WebkitBackgroundClip: "text",
                             WebkitTextFillColor: "transparent",
@@ -457,7 +511,9 @@ export function KaraokeStage({
                       );
                     })
                   ) : (
-                    <span className={isActive ? "text-cyan-300" : "text-white/75"}>{line.text}</span>
+                    <span style={isActive ? { color: fillFor(line) } : undefined} className={isActive ? "" : "text-white/75"}>
+                      {line.text}
+                    </span>
                   )}
                 </div>
               </div>

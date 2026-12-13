@@ -8,11 +8,12 @@ from typing import Any
 
 from fastapi import WebSocket
 
-from models import LiveSyncState, PartyState, QueueEntry, RankingEntry, SongRecord
+from models import LiveSyncState, PartyState, QueueEntry, RankingEntry, RankingSession, SongRecord
 from storage import get_party_state, save_party_state
 
 live_state = LiveSyncState()
 _CONNECTIONS: dict[WebSocket, str] = {}
+_AUTHORIZED: dict[WebSocket, bool] = {}
 _MAIN_LOOP: asyncio.AbstractEventLoop | None = None
 
 
@@ -42,7 +43,9 @@ def _record_recent_singer(party: PartyState, singers: str) -> None:
     party.recent_singers = party.recent_singers[:12]
 
 
-def add_to_queue(song_id: str, singers: str, play_now: bool = False) -> tuple[PartyState, LiveSyncState]:
+def add_to_queue(
+    song_id: str, singers: str, play_now: bool = False, source: str = "organizer"
+) -> tuple[PartyState, LiveSyncState]:
     party = get_party_state()
     clean_singers = singers.strip().upper() or "INVITADO"
     _record_recent_singer(party, clean_singers)
@@ -53,6 +56,7 @@ def add_to_queue(song_id: str, singers: str, play_now: bool = False) -> tuple[Pa
         singers=clean_singers,
         added_at=_now_iso(),
         status="singing" if play_now else "waiting",
+        source="guest" if source == "guest" else "organizer",
     )
 
     if play_now:
@@ -192,7 +196,26 @@ def delete_ranking_entry(rank_id: str) -> PartyState:
 
 def clear_ranking() -> PartyState:
     party = get_party_state()
+    if party.ranking:
+        session = RankingSession(
+            id=uuid.uuid4().hex[:10],
+            closed_at=_now_iso(),
+            venue_name=party.venue_name,
+            entries=list(party.ranking),
+        )
+        party.ranking_history.insert(0, session)
+        party.ranking_history = party.ranking_history[:50]
     party.ranking = []
+    save_party_state(party)
+    live_state.last_celebration = None
+    if live_state.tv_mode == "celebration":
+        live_state.tv_mode = "lobby"
+    return party
+
+
+def delete_ranking_history(session_id: str) -> PartyState:
+    party = get_party_state()
+    party.ranking_history = [h for h in party.ranking_history if h.id != session_id]
     save_party_state(party)
     return party
 
@@ -201,9 +224,10 @@ def _refresh_tv_count() -> None:
     live_state.tv_clients = sum(1 for role in _CONNECTIONS.values() if role == "tv")
 
 
-async def register_ws(ws: WebSocket, role: str) -> None:
+async def register_ws(ws: WebSocket, role: str, authorized: bool = True) -> None:
     await ws.accept()
     _CONNECTIONS[ws] = role
+    _AUTHORIZED[ws] = authorized
     _refresh_tv_count()
     await ws.send_text(
         json.dumps(
@@ -220,6 +244,7 @@ async def register_ws(ws: WebSocket, role: str) -> None:
 
 async def unregister_ws(ws: WebSocket) -> None:
     _CONNECTIONS.pop(ws, None)
+    _AUTHORIZED.pop(ws, None)
     _refresh_tv_count()
     await broadcast_full_state()
 
@@ -296,7 +321,13 @@ async def handle_ws_message(ws: WebSocket, raw_text: str) -> None:
         )
         return
 
+    authorized = _AUTHORIZED.get(ws, True)
+    role = _CONNECTIONS.get(ws, "organizer")
+
     if mtype == "sync_clock":
+        # Only the audio host may drive the shared clock
+        if not authorized and not (role == "tv" and live_state.audio_output == "tv"):
+            return
         live_state.is_playing = bool(msg.get("is_playing", live_state.is_playing))
         live_state.anchor_song_time = float(msg.get("song_time", live_state.anchor_song_time))
         live_state.anchor_server_ms = time.time() * 1000.0
@@ -308,6 +339,8 @@ async def handle_ws_message(ws: WebSocket, raw_text: str) -> None:
             live_state.stem_mode = msg["stem_mode"]
         if "show_video_bg" in msg:
             live_state.show_video_bg = bool(msg["show_video_bg"])
+        if "show_pitch_lane" in msg:
+            live_state.show_pitch_lane = bool(msg["show_pitch_lane"])
         if "live_mic_score" in msg:
             live_state.live_mic_score = int(msg["live_mic_score"])
         if "live_mic_note" in msg:
@@ -325,6 +358,8 @@ async def handle_ws_message(ws: WebSocket, raw_text: str) -> None:
         return
 
     if mtype == "command":
+        if not authorized:
+            return
         out = json.dumps(msg)
         for peer in list(_CONNECTIONS.keys()):
             if peer is not ws:

@@ -51,7 +51,8 @@ Write-Host "Descargando modelo IA de voz (28 MB)..." -ForegroundColor Yellow
 if (-not $SkipFrontendBuild -and (Get-Command npm -ErrorAction SilentlyContinue)) {
     Write-Host "Compilando interfaz web..." -ForegroundColor Yellow
     Push-Location $FrontendDir
-    if (!(Test-Path "node_modules")) { npm install }
+    # Always sync dependencies: new packages (e.g. qrcode-generator) must be installed before building
+    npm install
     npm run build
     Pop-Location
 }

@@ -1,5 +1,7 @@
 import {
+  Activity,
   FileEdit,
+  Keyboard,
   ListMusic,
   Maximize2,
   Mic,
@@ -28,6 +30,9 @@ interface PlayerControlsBarProps {
   pitchSemitones: number;
   lyricOffset: number;
   showVideoBg: boolean;
+  showPitchLane?: boolean;
+  hasPitch?: boolean;
+  onTogglePitchLane?: () => void;
   micEnabled: boolean;
   onTogglePlay: () => void;
   onRestartSong: () => void;
@@ -40,6 +45,7 @@ interface PlayerControlsBarProps {
   onToggleVideoBg: () => void;
   onToggleMic: () => void;
   onOpenLyricsEdit: () => void;
+  onOpenTimingEditor?: () => void;
   onOpenLibrary: () => void;
   onOpenSettings: () => void;
   onToggleFullscreen: () => void;
@@ -55,6 +61,9 @@ export function PlayerControlsBar({
   pitchSemitones,
   lyricOffset,
   showVideoBg,
+  showPitchLane = false,
+  hasPitch = false,
+  onTogglePitchLane,
   micEnabled,
   onTogglePlay,
   onRestartSong,
@@ -67,6 +76,7 @@ export function PlayerControlsBar({
   onToggleVideoBg,
   onToggleMic,
   onOpenLyricsEdit,
+  onOpenTimingEditor,
   onOpenLibrary,
   onOpenSettings,
   onToggleFullscreen,
@@ -232,6 +242,32 @@ export function PlayerControlsBar({
         >
           <FileEdit className="w-4 h-4" />
         </button>
+
+        {onTogglePitchLane && hasPitch && (
+          <button
+            type="button"
+            onClick={onTogglePitchLane}
+            className={`p-2 rounded-xl border cursor-pointer ${
+              showPitchLane
+                ? "bg-cyan-500/20 border-cyan-400/40 text-cyan-200"
+                : "bg-white/5 hover:bg-white/10 border-white/10 text-slate-400"
+            }`}
+            title="Barra de melodía (notas a cantar) en escenario y TV"
+          >
+            <Activity className="w-4 h-4" />
+          </button>
+        )}
+
+        {onOpenTimingEditor && (
+          <button
+            type="button"
+            onClick={onOpenTimingEditor}
+            className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 cursor-pointer"
+            title="Sincronizar letra a mano (tocando Espacio) y armar duetos"
+          >
+            <Keyboard className="w-4 h-4" />
+          </button>
+        )}
 
         <button
           type="button"

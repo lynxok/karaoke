@@ -3,24 +3,32 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+import hmac
+import shutil
+import time as _time
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import model_manager
 import party_hub
 import updater
-from models import AppSettings, LyricLine, SongRecord
+from models import AppSettings, LyricLine, LyricWord, SongRecord
 from pipeline.ffmpeg_utils import ensure_ffmpeg_in_path
 from pipeline.lyrics_hybrid import (
     align_official_lines_with_whisper,
     align_plain_text_to_timed_lines,
+    compute_vocal_envelope,
+    estimate_intro_offset,
     fetch_lrclib,
     group_words_into_karaoke_lines,
+    shift_lines,
     transcribe_whisper_words,
 )
-from pipeline.queue_worker import QueueTask, enqueue_song, start_worker
+from pipeline.queue_worker import QueueTask, enqueue_song, pending_song_ids, start_worker
 from pipeline.structure_pitch import detect_song_sections
 from pipeline.vocal_separator import is_onnx_ready
 from pipeline.youtube import clean_song_metadata, search_youtube
@@ -52,6 +60,46 @@ app.add_middleware(
 )
 
 app.mount("/media", StaticFiles(directory=str(SONGS_DIR)), name="media")
+
+
+# --- Organizer PIN (protects the console from other devices on the bar WiFi) ---
+
+_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+_PUBLIC_PREFIXES = ("/api/guest/", "/api/auth/", "/api/health")
+_PROTECTED_READ_PREFIXES = ("/api/settings", "/api/models", "/api/update", "/api/storage")
+
+
+def _is_local(host: str | None) -> bool:
+    return (host or "") in _LOCAL_HOSTS
+
+
+def _pin_ok(provided: str | None) -> bool:
+    pin = get_settings().organizer_pin.strip()
+    if not pin:
+        return True
+    return bool(provided) and hmac.compare_digest(str(provided).strip(), pin)
+
+
+@app.middleware("http")
+async def organizer_pin_guard(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and not path.startswith(_PUBLIC_PREFIXES):
+        needs_pin = request.method in ("POST", "PUT", "PATCH", "DELETE") or path.startswith(_PROTECTED_READ_PREFIXES)
+        if needs_pin and not _is_local(request.client.host if request.client else None):
+            if not _pin_ok(request.headers.get("x-karaoke-pin")):
+                return JSONResponse(status_code=401, content={"detail": "PIN del organizador requerido."})
+    return await call_next(request)
+
+
+@app.get("/api/auth/check")
+def api_auth_check(request: Request) -> dict:
+    local = _is_local(request.client.host if request.client else None)
+    pin_set = bool(get_settings().organizer_pin.strip())
+    return {
+        "pin_required": pin_set and not local,
+        "pin_ok": local or _pin_ok(request.headers.get("x-karaoke-pin")),
+        "is_local": local,
+    }
 
 
 @app.on_event("startup")
@@ -198,6 +246,42 @@ class LyricsEditRequest(BaseModel):
     plain_text: str
 
 
+class TimedLyricsRequest(BaseModel):
+    lines: list[LyricLine]
+    duet_names: list[str] | None = None
+
+
+@app.put("/api/songs/{song_id}/lyrics/timed", response_model=SongRecord)
+async def api_edit_lyrics_timed(song_id: str, payload: TimedLyricsRequest) -> SongRecord:
+    """Save lyrics edited with the tap-to-sync editor (line times, word times and duet singer)."""
+    rec = get_song(song_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Canción no encontrada.")
+    clean: list[LyricLine] = []
+    for ln in sorted(payload.lines, key=lambda x: x.start):
+        text = ln.text.strip()
+        if not text:
+            continue
+        start = max(0.0, float(ln.start))
+        end = max(start + 0.2, float(ln.end))
+        words = [
+            LyricWord(word=w.word, start=round(max(start, w.start), 3), end=round(min(max(w.start + 0.05, w.end), end + 0.5), 3))
+            for w in ln.words
+            if w.word.strip()
+        ]
+        clean.append(
+            LyricLine(start=round(start, 3), end=round(end, 3), text=text, words=words, singer=int(ln.singer) if ln.singer in (0, 1, 2) else 0)
+        )
+    rec.lyrics = clean
+    rec.lyrics_source = "manual"
+    if payload.duet_names is not None:
+        rec.duet_names = [n.strip()[:40] for n in payload.duet_names[:2]]
+    rec.sections = detect_song_sections(clean, rec.duration)
+    upsert_song(rec)
+    await party_hub.broadcast_json({"type": "song_updated", "song": rec.model_dump()})
+    return rec
+
+
 @app.put("/api/songs/{song_id}/lyrics", response_model=SongRecord)
 async def api_edit_lyrics(song_id: str, payload: LyricsEditRequest) -> SongRecord:
     rec = get_song(song_id)
@@ -224,11 +308,17 @@ async def api_retranscribe(song_id: str, language: str = "auto") -> SongRecord:
     settings = get_settings()
     official_lines = rec.lyrics if rec.lyrics_source == "manual" and rec.lyrics else []
     src_tag = rec.lyrics_source
+    line_timed = False
+    env = compute_vocal_envelope(voc_mp3)
     if not official_lines:
         lrc_lines, plain_txt, lrc_src = fetch_lrclib(rec.title, rec.artist or "", rec.duration)
         if lrc_lines:
+            if env is not None:
+                off = estimate_intro_offset(lrc_lines, env, hop_hz=50)
+                lrc_lines = shift_lines(lrc_lines, off)
             official_lines = lrc_lines
             src_tag = lrc_src
+            line_timed = True
         elif plain_txt:
             official_lines = [
                 LyricLine(start=0.0, end=0.0, text=ln.strip())
@@ -245,7 +335,9 @@ async def api_retranscribe(song_id: str, language: str = "auto") -> SongRecord:
         initial_prompt=prompt_txt,
     )
     if official_lines and w_words:
-        lines = align_official_lines_with_whisper(official_lines, w_words)
+        lines = align_official_lines_with_whisper(official_lines, w_words, env=env, line_timed=line_timed)
+    elif official_lines:
+        lines = official_lines
     else:
         lines = group_words_into_karaoke_lines(w_words)
         src_tag = w_src
@@ -269,6 +361,39 @@ def api_put_settings(payload: AppSettings) -> AppSettings:
     return save_settings(payload)
 
 
+# --- Extensible AI Models Manager ---
+
+@app.get("/api/models")
+def api_list_models() -> list[dict]:
+    return model_manager.list_all_models()
+
+
+class CustomModelRequest(BaseModel):
+    name: str
+    kind: str  # "whisper" | "mdx"
+    source: str  # HuggingFace repo/size or .onnx URL
+
+
+@app.post("/api/models/custom")
+def api_add_custom_model(payload: CustomModelRequest) -> dict:
+    return model_manager.add_custom_model(payload.name, payload.kind, payload.source)
+
+
+@app.post("/api/models/download")
+def api_download_model(model_id: str) -> dict:
+    return model_manager.start_model_download(model_id)
+
+
+@app.get("/api/models/download/status")
+def api_download_model_status() -> dict:
+    return model_manager.get_download_status()
+
+
+@app.post("/api/models/activate")
+def api_activate_model(model_id: str) -> dict:
+    return model_manager.activate_model(model_id)
+
+
 # --- Party Organizer, Queue, Ranking & TV Sync ---
 
 @app.get("/api/network-info")
@@ -278,6 +403,7 @@ def api_network_info() -> dict:
         "lan_ip": ip,
         "port": 8090,
         "tv_url": f"http://{ip}:8090/?tv=1",
+        "guest_url": f"http://{ip}:8090/?pedir=1",
     }
 
 
@@ -352,6 +478,10 @@ async def api_party_stage(payload: PartyStageRequest) -> dict:
             song_id=payload.song_id,
             singers=payload.singers,
         )
+        played = get_song(live.active_song_id) if live.active_song_id else None
+        if played:
+            played.last_played_at = datetime.now(timezone.utc).isoformat()
+            upsert_song(played)
     else:
         party = get_party_state()
         live = party_hub.live_state
@@ -391,6 +521,13 @@ async def api_party_ranking_delete(rank_id: str) -> dict:
 @app.delete("/api/party/ranking")
 async def api_party_ranking_clear() -> dict:
     party = party_hub.clear_ranking()
+    await party_hub.broadcast_full_state()
+    return {"party": party.model_dump(), "live": party_hub.live_state.model_dump()}
+
+
+@app.delete("/api/party/ranking/history/{session_id}")
+async def api_party_ranking_history_delete(session_id: str) -> dict:
+    party = party_hub.delete_ranking_history(session_id)
     await party_hub.broadcast_full_state()
     return {"party": party.model_dump(), "live": party_hub.live_state.model_dump()}
 
@@ -447,9 +584,203 @@ def api_update_install(payload: UpdateInstallRequest) -> dict:
     return updater.start_update_install(payload.download_url, payload.asset_name)
 
 
+# --- Storage usage / cleanup ---
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for f in path.rglob("*"):
+        try:
+            if f.is_file():
+                total += f.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+@app.get("/api/storage")
+def api_storage() -> dict:
+    items = []
+    total = 0
+    for rec in list_songs():
+        d = song_dir(rec.id)
+        size = _dir_size(d)
+        video = d / "video.mp4"
+        video_size = video.stat().st_size if video.exists() else 0
+        total += size
+        items.append(
+            {
+                "id": rec.id,
+                "title": rec.title,
+                "artist": rec.artist,
+                "bytes": size,
+                "video_bytes": video_size,
+                "created_at": rec.created_at,
+                "last_played_at": rec.last_played_at,
+                "status": rec.status,
+            }
+        )
+    try:
+        disk = shutil.disk_usage(str(SONGS_DIR))
+        free = disk.free
+    except Exception:
+        free = None
+    items.sort(key=lambda x: x["bytes"], reverse=True)
+    return {"total_bytes": total, "disk_free_bytes": free, "songs": items}
+
+
+class StorageCleanupRequest(BaseModel):
+    unused_days: int | None = None  # delete songs not played in N days
+    drop_videos: bool = False  # remove background videos only
+    song_ids: list[str] | None = None  # explicit delete list
+
+
+@app.post("/api/storage/cleanup")
+async def api_storage_cleanup(payload: StorageCleanupRequest) -> dict:
+    freed = 0
+    deleted: list[str] = []
+    protected = {e.song_id for e in get_party_state().queue}
+    if party_hub.live_state.active_song_id:
+        protected.add(party_hub.live_state.active_song_id)
+    protected.update(pending_song_ids())
+    now = datetime.now(timezone.utc)
+
+    for rec in list_songs():
+        if rec.id in protected:
+            continue
+        d = song_dir(rec.id)
+        remove = False
+        if payload.song_ids and rec.id in payload.song_ids:
+            remove = True
+        elif payload.unused_days is not None and rec.status in ("done", "error"):
+            ref = rec.last_played_at or rec.created_at
+            try:
+                age_days = (now - datetime.fromisoformat(ref)).total_seconds() / 86400.0
+            except Exception:
+                age_days = 0.0
+            remove = age_days >= payload.unused_days
+        if remove:
+            freed += _dir_size(d)
+            delete_song(rec.id)
+            deleted.append(rec.id)
+            continue
+        if payload.drop_videos:
+            vid = d / "video.mp4"
+            if vid.exists() and not (rec.youtube_id is None and rec.tracks and rec.tracks.video):
+                freed += vid.stat().st_size
+                vid.unlink(missing_ok=True)
+                if rec.tracks:
+                    rec.tracks.video = None
+                upsert_song(rec)
+    return {"freed_bytes": freed, "deleted": deleted}
+
+
+# --- Guest requests from phones (QR on the TV) ---
+
+_GUEST_HITS: dict[str, list[float]] = {}
+
+
+class GuestRequest(BaseModel):
+    singers: str
+    song_id: str | None = None
+    youtube_url: str | None = None
+    title: str | None = None
+    artist: str | None = None
+    thumbnail: str | None = None
+    duration: float = 0.0
+
+
+@app.get("/api/guest/info")
+def api_guest_info() -> dict:
+    settings = get_settings()
+    party = get_party_state()
+    return {
+        "enabled": settings.guest_requests != "off",
+        "venue_name": party.venue_name,
+        "venue_logo_url": party.venue_logo_url,
+        "queue_length": len(party.queue),
+        "max_pending": settings.guest_max_pending,
+    }
+
+
+@app.get("/api/guest/songs")
+def api_guest_songs() -> list[dict]:
+    return [
+        {"id": r.id, "title": r.title, "artist": r.artist, "thumbnail": r.thumbnail, "duration": r.duration}
+        for r in list_songs()
+        if r.status == "done"
+    ]
+
+
+@app.get("/api/guest/search")
+def api_guest_search(q: str) -> list[dict]:
+    if get_settings().guest_requests == "off":
+        raise HTTPException(status_code=403, detail="Pedidos desactivados.")
+    return yt_search(q)
+
+
+@app.post("/api/guest/request")
+async def api_guest_request(payload: GuestRequest, request: Request) -> dict:
+    settings = get_settings()
+    if settings.guest_requests == "off":
+        raise HTTPException(status_code=403, detail="El organizador desactivó los pedidos por celular.")
+    singers = payload.singers.strip()[:60]
+    if not singers:
+        raise HTTPException(status_code=400, detail="Poné tu nombre.")
+
+    ip = request.client.host if request.client else "?"
+    now = _time.time()
+    hits = [t for t in _GUEST_HITS.get(ip, []) if now - t < 600]
+    if len(hits) >= 6:
+        raise HTTPException(status_code=429, detail="Demasiados pedidos seguidos. Esperá unos minutos.")
+
+    party = get_party_state()
+    pending_by_name = sum(1 for e in party.queue if e.source == "guest" and e.singers.lower() == singers.upper().lower())
+    if pending_by_name >= max(1, settings.guest_max_pending):
+        raise HTTPException(status_code=429, detail="Ya tenés canciones en la cola. Esperá tu turno.")
+
+    if payload.song_id:
+        rec = get_song(payload.song_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="Canción no encontrada.")
+        song_id = rec.id
+        title = rec.title
+    elif payload.youtube_url:
+        url = payload.youtube_url.strip()
+        if not url.startswith("https://") or ("youtube.com" not in url and "youtu.be" not in url):
+            raise HTTPException(status_code=400, detail="Enlace inválido.")
+        song_id = uuid.uuid4().hex[:12]
+        song_dir(song_id)
+        clean_title, clean_artist = clean_song_metadata(payload.title or "Descargando de YouTube...", payload.artist)
+        rec = SongRecord(
+            id=song_id,
+            title=clean_title,
+            artist=clean_artist or None,
+            thumbnail=payload.thumbnail,
+            duration=payload.duration,
+            created_at=datetime.now(timezone.utc).isoformat(),
+            status="queued",
+            progress=5,
+            stage_label="Pedido desde celular — en cola...",
+        )
+        upsert_song(rec)
+        enqueue_song(QueueTask(song_id=song_id, youtube_url=url))
+        title = clean_title
+    else:
+        raise HTTPException(status_code=400, detail="Elegí una canción.")
+
+    hits.append(now)
+    _GUEST_HITS[ip] = hits
+    party, _ = party_hub.add_to_queue(song_id, singers, source="guest")
+    await party_hub.broadcast_full_state()
+    position = next((i + 1 for i, e in enumerate(party.queue) if e.song_id == song_id), len(party.queue))
+    return {"ok": True, "title": title, "position": position}
+
+
 @app.websocket("/ws")
-async def ws_endpoint(websocket: WebSocket, role: str = "organizer") -> None:
-    await party_hub.register_ws(websocket, role=role)
+async def ws_endpoint(websocket: WebSocket, role: str = "organizer", pin: str = "") -> None:
+    host = websocket.client.host if websocket.client else None
+    authorized = _is_local(host) or _pin_ok(pin)
+    await party_hub.register_ws(websocket, role=role, authorized=authorized)
     try:
         while True:
             text = await websocket.receive_text()
