@@ -101,6 +101,12 @@ export interface AppSettings {
   organizer_pin?: string;
   guest_requests?: "off" | "auto";
   guest_max_pending?: number;
+  wifi_ssid?: string;
+  wifi_password?: string;
+  wifi_security?: "WPA" | "WEP" | "nopass";
+  wifi_hidden?: boolean;
+  wifi_show_qr?: boolean;
+  guest_host_override?: string;
 }
 
 export interface AiModelItem {

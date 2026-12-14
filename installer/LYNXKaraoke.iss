@@ -1,5 +1,5 @@
-#define MyAppName "LYNX Karaoke"
-#define MyAppVersion "1.1.0"
+﻿#define MyAppName "LYNX Karaoke"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "LYNX"
 #define MyAppExeName "LYNXKaraoke.vbs"
 #define MyAppTvExeName "LYNXKaraokeTV.vbs"
@@ -37,6 +37,8 @@ Source: "..\frontend\dist\*"; DestDir: "{app}\frontend\dist"; Flags: ignoreversi
 Source: "launch.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "setup_env.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stop_server.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "diagnostico.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "LYNXKaraokeDiag.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LYNXKaraoke.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LYNXKaraokeTV.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "karaoke.ico"; DestDir: "{app}"; Flags: ignoreversion
@@ -44,6 +46,7 @@ Source: "karaoke.ico"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: """{app}\{#MyAppExeName}"""; WorkingDir: "{app}"; IconFilename: "{app}\karaoke.ico"
 Name: "{group}\{#MyAppName} - Pantalla TV"; Filename: "wscript.exe"; Parameters: """{app}\{#MyAppTvExeName}"""; WorkingDir: "{app}"; IconFilename: "{app}\karaoke.ico"
+Name: "{group}\{#MyAppName} - Diagnóstico"; Filename: "wscript.exe"; Parameters: """{app}\LYNXKaraokeDiag.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\karaoke.ico"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: """{app}\{#MyAppExeName}"""; WorkingDir: "{app}"; IconFilename: "{app}\karaoke.ico"; Tasks: desktopicon
 Name: "{autodesktop}\{#MyAppName} - Pantalla TV"; Filename: "wscript.exe"; Parameters: """{app}\{#MyAppTvExeName}"""; WorkingDir: "{app}"; IconFilename: "{app}\karaoke.ico"; Tasks: desktopicon
@@ -54,3 +57,16 @@ Filename: "wscript.exe"; Parameters: """{app}\{#MyAppExeName}"""; Description: "
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\stop_server.ps1"""; RunOnceId: "StopKaraokeServer"
+
+[Code]
+// Stop a running LYNX Karaoke server before overwriting its files (upgrade over an open app)
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Exec('powershell.exe',
+    '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Get-NetTCPConnection -LocalPort 8090 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+end;
+

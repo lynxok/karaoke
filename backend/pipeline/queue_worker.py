@@ -1,4 +1,5 @@
 import itertools
+import logging
 import threading
 import traceback
 from dataclasses import dataclass, field
@@ -82,6 +83,7 @@ class _PartyAwareQueue:
             return [t.song_id for t in sorted(self._items, key=self._priority)]
 
 
+log = logging.getLogger("lynx.worker")
 _TASK_QUEUE = _PartyAwareQueue()
 _WORKER_STARTED = False
 _WORKER_LOCK = threading.Lock()
@@ -137,13 +139,14 @@ def _worker_loop() -> None:
         try:
             _process_task(task)
         except Exception:
-            traceback.print_exc()
+            log.exception("Error procesando canción")
         finally:
             _TASK_QUEUE.task_done()
 
 
 def _process_task(task: QueueTask) -> None:
     sid = task.song_id
+    log.info("Procesando canción %s (%s)", sid, task.youtube_url or task.local_file)
     out_dir = song_dir(sid)
     settings = get_settings()
     wav_path = out_dir / "input_tmp.wav"
@@ -256,7 +259,7 @@ def _process_task(task: QueueTask) -> None:
                             cur.lyrics = shift_lines(cur.lyrics, off_p)
                             cur.sections = detect_song_sections(cur.lyrics, duration)
                 except Exception:
-                    traceback.print_exc()
+                    log.exception("Error procesando canción")
             if not fast_lines:
                 prev_voc_wav = out_dir / "prev_voc_tmp.wav"
                 try:
@@ -340,7 +343,7 @@ def _process_task(task: QueueTask) -> None:
                     fast_lines = shift_lines(fast_lines, off_full)
                     _update_song(sid, stage_label=f"Desfase de intro corregido ({off_full:+.1f}s)")
             except Exception:
-                traceback.print_exc()
+                log.exception("Error procesando canción")
         official_lines = fast_lines
         if not official_lines and plain_lyrics:
             official_lines = [
@@ -382,6 +385,7 @@ def _process_task(task: QueueTask) -> None:
             sections=sections,
             vocal_pitch=pitch,
         )
+        log.info("Canción %s lista (letra: %s, %d líneas)", sid, lyrics_source, len(final_lines))
 
         # Optional lightweight 480p muted video in background after song is already done
         if yt_url and settings.download_video_bg:
@@ -394,7 +398,7 @@ def _process_task(task: QueueTask) -> None:
                     party_hub.notify_song_updated_threadsafe(cur2)
 
     except Exception as exc:
-        traceback.print_exc()
+        log.exception("Error procesando canción")
         _update_song(sid, status="error", progress=0, stage_label="Error en el procesamiento", error=str(exc))
     finally:
         for tmp in (wav_path, vocals_wav, inst_wav, prev_wav):

@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import applog
 import model_manager
 import party_hub
 import updater
@@ -46,8 +47,13 @@ from storage import (
     upsert_song,
 )
 
-ensure_ffmpeg_in_path()
 ensure_dirs()
+log = applog.setup_logging()
+try:
+    _ffmpeg = ensure_ffmpeg_in_path()
+    log.info("FFmpeg: %s", _ffmpeg or "NO ENCONTRADO (no se van a poder procesar canciones)")
+except Exception:  # never block the server start because of ffmpeg
+    log.exception("No se pudo ubicar FFmpeg")
 
 app = FastAPI(title="LYNX Karaoke API", version="1.0.0")
 
@@ -66,7 +72,7 @@ app.mount("/media", StaticFiles(directory=str(SONGS_DIR)), name="media")
 
 _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
 _PUBLIC_PREFIXES = ("/api/guest/", "/api/auth/", "/api/health")
-_PROTECTED_READ_PREFIXES = ("/api/settings", "/api/models", "/api/update", "/api/storage")
+_PROTECTED_READ_PREFIXES = ("/api/settings", "/api/models", "/api/update", "/api/storage", "/api/wifi", "/api/logs", "/api/network-details")
 
 
 def _is_local(host: str | None) -> bool:
@@ -104,16 +110,49 @@ def api_auth_check(request: Request) -> dict:
 
 @app.on_event("startup")
 async def on_startup() -> None:
+    from version import APP_VERSION
+
     start_worker()
     party_hub.set_main_loop(asyncio.get_running_loop())
+    try:
+        onnx = is_onnx_ready("cpu_fast")
+    except Exception:
+        onnx = False
+    log.info(
+        "LYNX Karaoke v%s INICIADO | IP de red %s | canciones %d | motor ONNX %s",
+        APP_VERSION,
+        party_hub.get_lan_ip(),
+        len(list_songs()),
+        "listo" if onnx else "NO disponible",
+    )
+
+
+@app.on_event("shutdown")
+async def on_shutdown() -> None:
+    log.info("Servidor detenido.")
+
+
+@app.get("/api/logs")
+def api_logs(lines: int = 200) -> dict:
+    """Backend + launcher logs for the in-app viewer (organizer only)."""
+    n = max(20, min(2000, lines))
+    return {
+        "backend": applog.tail(applog.BACKEND_LOG, n),
+        "launch": applog.tail(applog.LAUNCH_LOG, 80),
+        "backend_err": applog.tail(applog.BACKEND_ERR_LOG, 60),
+        "log_dir": str(applog.LOG_DIR),
+    }
 
 
 @app.get("/api/health")
 def health() -> dict:
     import os
 
+    from version import APP_VERSION
+
     return {
         "status": "ok",
+        "version": APP_VERSION,
         "cpu_threads": max(1, (os.cpu_count() or 4) - 1),
         "onnx_ready": is_onnx_ready("cpu_fast"),
     }
@@ -396,14 +435,121 @@ def api_activate_model(model_id: str) -> dict:
 
 # --- Party Organizer, Queue, Ranking & TV Sync ---
 
+def _guest_host() -> str:
+    override = get_settings().guest_host_override.strip()
+    if override:
+        return override.replace("http://", "").replace("https://", "").rstrip("/").split("/")[0]
+    return party_hub.get_lan_ip()
+
+
+def parse_netsh_ssid(output: str) -> str | None:
+    """Extract the connected SSID from `netsh wlan show interfaces` (any Windows language)."""
+    connected = None
+    for raw in output.splitlines():
+        line = raw.strip()
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key = key.strip().lower()
+        value = value.strip()
+        if key == "ssid" and value:
+            connected = value
+            break
+    return connected
+
+
+@app.get("/api/wifi/detect")
+def api_wifi_detect() -> dict:
+    """Name of the WiFi network this PC is connected to (Windows only; Ethernet returns none)."""
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        return {"ssid": None, "reason": "Solo disponible en Windows."}
+    try:
+        out = subprocess.run(
+            ["netsh", "wlan", "show", "interfaces"],
+            capture_output=True,
+            timeout=6,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            text = out.stdout.decode("oem", errors="replace")  # console code page (Windows only codec)
+        except LookupError:
+            text = out.stdout.decode("utf-8", errors="replace")
+        ssid = parse_netsh_ssid(text)
+        if not ssid:
+            return {"ssid": None, "reason": "Esta PC no está conectada por WiFi (¿cable?). Escribí el nombre a mano."}
+        return {"ssid": ssid, "reason": None}
+    except Exception as exc:
+        return {"ssid": None, "reason": f"No se pudo detectar: {exc}"}
+
+
+_NET_PS = r"""
+$ip = '__IP__'
+$cfg = Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.IPv4Address.IPAddress -contains $ip } | Select-Object -First 1
+if (-not $cfg) { '{}' ; exit }
+$ad = Get-NetAdapter -InterfaceIndex $cfg.InterfaceIndex -ErrorAction SilentlyContinue
+$ipi = Get-NetIPInterface -InterfaceIndex $cfg.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+[pscustomobject]@{
+  adapter = $cfg.InterfaceAlias
+  description = $ad.InterfaceDescription
+  mac = $ad.MacAddress
+  gateway = ($cfg.IPv4DefaultGateway | Select-Object -First 1).NextHop
+  dhcp = [string]$ipi.Dhcp
+  wireless = ($ad.PhysicalMediaType -match '802\.11') -or ($ad.InterfaceDescription -match 'Wi-?Fi|Wireless|802\.11')
+} | ConvertTo-Json -Compress
+"""
+
+
+@app.get("/api/network-details")
+def api_network_details() -> dict:
+    """Data needed to reserve this PC's IP in the router (MAC, gateway) + IP-change warning."""
+    import json as _json
+    import subprocess
+    import sys
+
+    ip = party_hub.get_lan_ip()
+    override = get_settings().guest_host_override.strip()
+    override_host = override.replace("http://", "").replace("https://", "").split("/")[0].split(":")[0]
+    out: dict = {
+        "ip": ip,
+        "override": override_host or None,
+        "ip_changed": bool(override_host) and override_host != ip and override_host.replace(".", "").isdigit(),
+        "adapter": None,
+        "mac": None,
+        "gateway": None,
+        "dhcp": None,
+        "wireless": None,
+    }
+    if sys.platform != "win32":
+        return out
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _NET_PS.replace("__IP__", ip)],
+            capture_output=True,
+            timeout=12,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        data = _json.loads(res.stdout.decode("utf-8", errors="replace").strip() or "{}")
+        for k in ("adapter", "mac", "gateway", "wireless"):
+            out[k] = data.get(k)
+        dh = str(data.get("dhcp") or "")
+        out["dhcp"] = True if dh.lower() == "enabled" else False if dh.lower() == "disabled" else None
+    except Exception:
+        log.exception("No se pudieron leer los datos de red")
+    return out
+
+
 @app.get("/api/network-info")
 def api_network_info() -> dict:
     ip = party_hub.get_lan_ip()
+    gh = _guest_host()
     return {
         "lan_ip": ip,
         "port": 8090,
         "tv_url": f"http://{ip}:8090/?tv=1",
-        "guest_url": f"http://{ip}:8090/?pedir=1",
+        "guest_url": f"http://{gh}:8090/?pedir=1" if ":" not in gh else f"http://{gh}/?pedir=1",
     }
 
 
@@ -699,6 +845,17 @@ def api_guest_info() -> dict:
         "venue_logo_url": party.venue_logo_url,
         "queue_length": len(party.queue),
         "max_pending": settings.guest_max_pending,
+        # Public by design: it is the guest network shown on the TV and printed on the tables
+        "wifi": (
+            {
+                "ssid": settings.wifi_ssid,
+                "password": settings.wifi_password if settings.wifi_security != "nopass" else "",
+                "security": settings.wifi_security,
+                "hidden": settings.wifi_hidden,
+            }
+            if settings.wifi_show_qr and settings.wifi_ssid.strip()
+            else None
+        ),
     }
 
 

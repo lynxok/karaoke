@@ -54,11 +54,23 @@ if (-not $sysPy) {
 if (-not (Test-Path $PythonExe)) {
     Write-Host "[1/4] Creando entorno virtual Python..." -ForegroundColor Green
     & $sysPy -m venv $VenvDir
+    if (-not (Test-Path $PythonExe)) {
+        Write-Host "ERROR: no se pudo crear el entorno de Python en $VenvDir" -ForegroundColor Red
+        Read-Host "Presiona Enter para salir"
+        exit 1
+    }
 }
 
 Write-Host "[2/4] Instalando dependencias CPU (sin GPU)..." -ForegroundColor Green
 & $PythonExe -m pip install --upgrade pip --quiet
 & $PythonExe -m pip install -r (Join-Path $BackendDir "requirements.txt")
+if ($LASTEXITCODE -ne 0) {
+    Write-Host ""
+    Write-Host "ERROR: no se pudieron instalar las dependencias (revisar conexion a internet)." -ForegroundColor Red
+    Write-Host "Volve a abrir LYNX Karaoke: el lanzador lo reintenta solo." -ForegroundColor Yellow
+    Read-Host "Presiona Enter para salir"
+    exit 1
+}
 
 $hasFfmpeg = (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $BinDir "ffmpeg.exe"))
 if (-not $hasFfmpeg) {

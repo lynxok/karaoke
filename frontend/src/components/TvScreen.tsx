@@ -5,6 +5,7 @@ import { usePartySync, type RemoteCommand } from "../sync/usePartySync";
 import type { SongRecord } from "../types/karaoke";
 import { KaraokeStage } from "./KaraokeStage";
 import { QrCode } from "./QrCode";
+import { buildWifiQr, type GuestWifi } from "../wifi";
 
 function playChime() {
   try {
@@ -41,6 +42,7 @@ export function TvScreen() {
   const [tvAudioBlocked, setTvAudioBlocked] = useState(false);
   const [guestUrl, setGuestUrl] = useState<string>("");
   const [guestEnabled, setGuestEnabled] = useState(true);
+  const [guestWifi, setGuestWifi] = useState<GuestWifi | null>(null);
 
   useEffect(() => {
     void fetch("/api/network-info")
@@ -50,7 +52,10 @@ export function TvScreen() {
     const loadGuest = () =>
       void fetch("/api/guest/info")
         .then((r) => r.json())
-        .then((d) => setGuestEnabled(Boolean(d.enabled)))
+        .then((d) => {
+          setGuestEnabled(Boolean(d.enabled));
+          setGuestWifi(d.wifi ?? null);
+        })
         .catch(() => {});
     loadGuest();
     const t = window.setInterval(loadGuest, 15000);
@@ -446,7 +451,29 @@ export function TvScreen() {
               </div>
             )}
 
-            {guestEnabled && guestUrl && (
+            {guestEnabled && guestUrl && guestWifi && (
+              <div className="grid grid-cols-2 gap-4">
+                <div className="flex items-center gap-4 rounded-3xl bg-white/5 border border-white/10 p-4">
+                  <QrCode value={buildWifiQr(guestWifi)} className="w-32 h-32 shrink-0" />
+                  <div className="min-w-0 space-y-1">
+                    <div className="text-xs font-black uppercase tracking-widest text-cyan-300">Paso 1 · WiFi</div>
+                    <div className="text-lg font-black text-white leading-tight truncate">{guestWifi.ssid}</div>
+                    {guestWifi.security !== "nopass" && guestWifi.password && (
+                      <div className="text-sm text-slate-300 font-mono truncate">Clave: {guestWifi.password}</div>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-4 rounded-3xl bg-white/5 border border-white/10 p-4">
+                  <QrCode value={guestUrl} className="w-32 h-32 shrink-0" />
+                  <div className="min-w-0 space-y-1">
+                    <div className="text-xs font-black uppercase tracking-widest text-cyan-300">Paso 2 · Pedí tu tema</div>
+                    <div className="text-lg font-black text-white leading-tight">Escaneá y anotate en la cola</div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {guestEnabled && guestUrl && !guestWifi && (
               <div className="flex items-center gap-5 rounded-3xl bg-white/5 border border-white/10 p-4">
                 <QrCode value={guestUrl} className="w-36 h-36 shrink-0" />
                 <div className="min-w-0 space-y-1">

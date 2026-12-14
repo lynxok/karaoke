@@ -101,6 +101,14 @@ class AppSettings(BaseModel):
     # Guest song requests from phones (QR)
     guest_requests: Literal["off", "auto"] = "auto"
     guest_max_pending: int = 2
+    # WiFi for guests: shown as a "join network" QR on the TV and on the printable table poster
+    wifi_ssid: str = ""
+    wifi_password: str = ""
+    wifi_security: Literal["WPA", "WEP", "nopass"] = "WPA"
+    wifi_hidden: bool = False
+    wifi_show_qr: bool = True
+    # Optional host/IP for the guest QR (e.g. a DHCP-reserved IP) instead of the auto-detected one
+    guest_host_override: str = ""
 
 
 class QueueEntry(BaseModel):

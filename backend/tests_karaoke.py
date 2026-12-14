@@ -200,11 +200,31 @@ def test_api_pin_guest_storage() -> None:
     r3 = lan.post("/api/guest/request", json={"singers": "Ana", "song_id": "guestsong01"})
     assert r2.status_code == 200 and r3.status_code == 429, (r2.text, r3.text)
 
+    # WiFi QR data is public (guest info) but detection is organizer-only
+    st.wifi_ssid = "Bar Invitados"
+    st.wifi_password = "cantar2026"
+    save_settings(st)
+    info = lan.get("/api/guest/info").json()
+    assert info["wifi"]["ssid"] == "Bar Invitados" and info["wifi"]["password"] == "cantar2026"
+    assert lan.get("/api/wifi/detect").status_code == 401
+    netsh_es = "Nombre                 : Wi-Fi\n    SSID                   : Bar Invitados\n    AP BSSID               : aa:bb:cc:dd:ee:ff\n"
+    assert main.parse_netsh_ssid(netsh_es) == "Bar Invitados"
+    assert main.parse_netsh_ssid("No hay ninguna interfaz inalámbrica en el sistema.") is None
+    st.guest_host_override = "192.168.0.50"
+    save_settings(st)
+    assert local.get("/api/network-info").json()["guest_url"] == "http://192.168.0.50:8090/?pedir=1"
+
+    nd = local.get("/api/network-details").json()
+    assert nd["override"] == "192.168.0.50" and "ip" in nd
+    assert lan.get("/api/logs").status_code == 401
+    logs = local.get("/api/logs").json()
+    assert any("INICIADO" in ln or "Python" in ln for ln in logs["backend"]), logs["backend"][-5:]
+
     usage = local.get("/api/storage").json()
     assert "total_bytes" in usage and any(x["id"] == "guestsong01" for x in usage["songs"])
     st.organizer_pin = ""
     save_settings(st)
-    print("[PASS] Organizer PIN guard, guest requests (rate limit) & storage usage")
+    print("[PASS] Organizer PIN guard, guest requests (rate limit), WiFi QR data & storage usage")
 
 
 if __name__ == "__main__":

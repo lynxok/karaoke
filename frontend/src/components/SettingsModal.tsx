@@ -3,6 +3,8 @@ import { Check, Download, ImagePlus, Plus, Trash2, X } from "lucide-react";
 import type { KaraokeAudioEngine } from "../audio/karaokeAudioEngine";
 import { LatencyCalibration } from "./LatencyCalibration";
 import { StorageManager } from "./StorageManager";
+import { WifiSettings } from "./WifiSettings";
+import { LogViewer } from "./LogViewer";
 import type { AiModelItem, AppSettings, LiveSyncState, PartyState } from "../types/karaoke";
 
 interface SettingsModalProps {
@@ -216,7 +218,11 @@ export function SettingsModal({
           </label>
         </div>
 
+        <WifiSettings settings={settings} onChange={setSettings} />
+
         <StorageManager onSongsChanged={onSongsChanged} />
+
+        <LogViewer />
 
         {/* Extensible AI Models Manager */}
         <div className="p-3 rounded-xl bg-slate-950/70 border border-white/10 space-y-2.5 text-xs">
